@@ -169,4 +169,70 @@ let run_tests pass_count fail_count failures _eval_string _eval_string_env _test
     (Nix_utils.nix_escape_indented_code "df['col'].str.replace('', '')")
     "df[${\"'\"}col${\"'\"}].str.replace(${\"'\"}${\"'\"}, ${\"'\"}${\"'\"})";
 
+  (* --- shell_single_quote (issue #549) --- *)
+  Printf.printf "  shell_single_quote:\n";
+
+  check "simple string"
+    (Nix_utils.shell_single_quote "hello")
+    "'hello'";
+
+  check "single quote uses POSIX close-escape-reopen"
+    (Nix_utils.shell_single_quote "a'b")
+    "'a'\\''b'";
+
+  check "empty string"
+    (Nix_utils.shell_single_quote "")
+    "''";
+
+  let contains hay needle =
+    let h = String.length hay and n = String.length needle in
+    if n = 0 then true
+    else begin
+      let found = ref false in
+      for i = 0 to h - n do
+        if String.sub hay i n = needle then found := true
+      done;
+      !found
+    end
+  in
+  let check_bool name cond =
+    if cond then begin
+      incr pass_count;
+      Printf.printf "  SUCCESS %s\n" name
+    end else begin
+      incr fail_count;
+      let msg = Printf.sprintf "  FAILURE %s\n" name in
+      failures := msg :: !failures;
+      Printf.printf "%s" msg
+    end
+  in
+  (* R artifact line from rn(script=...) path contains single quotes. *)
+  let r_line = "  r_write_ipc(x, file.path(Sys.getenv('out'), 'artifact'))" in
+  let r_quoted = Nix_utils.shell_single_quote r_line in
+  check_bool "R script line has no broken quoting"
+    (not (contains r_quoted "'\"\\'\"'"));
+  check_bool "R script line uses POSIX quoting"
+    (contains r_quoted "'\\''");
+  (* Python artifact line from pyn(script=...) path contains single quotes. *)
+  let py_line = "    py_write_json(x, os.path.join(os.environ['out'], 'artifact'))" in
+  let py_quoted = Nix_utils.shell_single_quote py_line in
+  check_bool "Python script line has no broken quoting"
+    (not (contains py_quoted "'\"\\'\"'"));
+  check_bool "Python script line uses POSIX quoting"
+    (contains py_quoted "'\\''");
+  (* Bash round-trip: echo quoted text must return source text. *)
+  let round_trip s =
+    let quoted = Nix_utils.shell_single_quote s in
+    let cmd = Printf.sprintf "echo %s" quoted in
+    let ic = Unix.open_process_in cmd in
+    let out =
+      (try input_line ic with End_of_file -> "")
+    in
+    let _ = Unix.close_process_in ic in
+    out = s
+  in
+  check_bool "bash round-trip keeps single quote" (round_trip "a'b");
+  check_bool "bash round-trip keeps R artifact line" (round_trip r_line);
+  check_bool "bash round-trip keeps Python artifact line" (round_trip py_line);
+
   print_newline ()
