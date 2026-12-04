@@ -34,7 +34,7 @@
 - **Pipeline and doc tooling hygiene**: Guarded `Sys.is_directory` in `builder_internal.ml`'s `source_recording_enabled` check, recorded manual `Test_pipeline` failures in `FAILURE SUMMARY`, and separated the `pipeline_overview_markdown` doc block from `pipeline_overview`.
 - **Cache invalidation notice**: Expanding `r_save_meta`, `py_save_meta`, and `jl_save_meta` changes the derivation hash of existing R, Python, and Julia pipeline nodes, so cached foreign node builds will rebuild once on upgrade.
 
-## [0.56.2] - 2026-10-29
+## [0.56.2] - 2026-12-04
 
 ### New features
 
