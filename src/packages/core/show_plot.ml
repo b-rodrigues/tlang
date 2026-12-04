@@ -423,7 +423,14 @@ let
   py-env = pkgs.${pyVersion}.withPackages (ps: builtins.map (p: ps.${p}) pyPackagesList);
   juliaDeps = toml.jl-dependencies or {};
   juliaVersion = juliaDeps.version or "lts";
-  juliaPackageName = if juliaVersion == "lts" then "julia-lts" else "julia_" + (builtins.replaceStrings ["."] ["_"] juliaVersion);
+  # "lts" selects julia-bin, matching the root flake: julia-lts (1.10.x)
+  # is flagged insecure upstream and refuses to evaluate. Keep in sync
+  # with Nix_generator.julia_attr_of_version.
+  juliaPackageName =
+    let v = juliaVersion; m = builtins.match "([0-9]+)\\.([0-9]+).*" v;
+    in if v == "lts" || v == "stable" || v == "bin" then "julia-bin"
+       else if m == null then "julia_" + v
+       else "julia_" + builtins.elemAt m 0 + builtins.elemAt m 1;
   juliaBase = pkgs.${juliaPackageName};
   juliaPackagesList = juliaDeps.packages or [];
   juliaPkg = if juliaPackagesList == [] then juliaBase else juliaBase.withPackages juliaPackagesList;

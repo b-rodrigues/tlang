@@ -2,7 +2,7 @@
   description = "T — A Functional Language for Tabular Data";
 
   inputs = {
-    nixpkgs.url = "github:rstats-on-nix/nixpkgs/2026-09-23";
+    nixpkgs.url = "github:rstats-on-nix/nixpkgs/2026-11-30";
     flake-utils.url = "github:numtide/flake-utils";
   };
 
@@ -146,6 +146,20 @@
           (p.lightgbm.overrideAttrs (old: {
             cmakeFlags = (old.cmakeFlags or []) ++ [ "-DUSE_GPU=OFF" ];
             buildInputs = (old.buildInputs or []) ++ [ pkgs.boost ];
+            # 2026-11-30 snapshot: upstream builds the Python wheel from the
+            # C++ git tree and postUnpack moves only pyproject.toml/README
+            # out of python-package/, so scikit-build-core (which searches
+            # only src/, python/, .) never finds the lightgbm/ sources and
+            # wheels ship just the .so (empty `import lightgbm`). Move the
+            # sources to python/ (not the root: root .gitignore anchors
+            # `/lightgbm`, which scikit-build-core honors and would exclude
+            # every moved file again) so the wheel is complete. Also copy
+            # the tree VERSION.txt into the package: __init__ sets
+            # __version__ only when that file is present.
+            postUnpack = (old.postUnpack or "") + ''
+              mkdir -p source/python && mv source/python-package/lightgbm source/python/
+              cp source/VERSION.txt source/python/lightgbm/VERSION.txt
+            '';
           }))
           skl2onnx
           onnxruntime
@@ -155,14 +169,24 @@
           ipykernel
         ]);
 
-        julia-with-packages = pkgs.julia-lts.withPackages [
+        # Julia 1.13 (julia-bin). Tracks the stable series, not LTS:
+        # julia-lts is 1.10.12, flagged insecure upstream (vendored
+        # MbedTLS/curl), so it cannot evaluate without an explicit
+        # permittedInsecurePackages allowance.
+        julia-with-packages = pkgs.julia-bin.withPackages [
           "DataFrames"
           "Tidier"
           "TidierPlots"
           "CSV"
           "JavaCall"
-          "ONNXRunTime"
-          "ONNX"
+          # NOTE (2026-11-30): "ONNXRunTime" and "ONNX" temporarily removed.
+          # Microsoft made github.com/microsoft/onnxruntime private on
+          # 2026-11-17 while investigating a supply-chain attack, so the
+          # release archives referenced by ONNXRunTime.jl's Artifacts.toml
+          # (e.g. onnxruntime-linux-x64-1.30.0.tgz) return 404 and the Julia
+          # depot cannot build. Re-add both lines once Microsoft restores
+          # the repository. T's native ONNX scoring (OCaml + nixpkgs
+          # onnxruntime) and Python onnxruntime (PyPI) are unaffected.
           "PrecompileTools"
           "StatsModels"
           "Statistics"

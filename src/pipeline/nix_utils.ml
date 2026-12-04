@@ -39,7 +39,7 @@ let is_pmml_jar_tool name =
   List.exists (fun (tool, _, _) -> tool = name) pmml_jar_tools
 
 let shell_single_quote s =
-  "'" ^ String.concat "'\"\\'\"'" (String.split_on_char '\'' s) ^ "'"
+  "'" ^ String.concat "'\\''" (String.split_on_char '\'' s) ^ "'"
 
 let nix_double_quote s =
   let buffer = Buffer.create (String.length s + 8) in

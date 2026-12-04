@@ -2322,9 +2322,20 @@ workspace = "python"
     && not (has "export LD_LIBRARY_PATH=")
     && not (has "openblas")
     && has "export JULIA_LOAD_PATH=\":${t-lang.packages.${system}.tlang-julia-path}:''${JULIA_LOAD_PATH:-}\""
+    && has "juliaPkg = pkgs.julia-bin.withPackages"
     && has "export R_LIBS_SITE="
     && has "_t_r_libs="
     && has "R --no-init-file --no-site-file --slave --no-restore");
+
+  test_pm "julia version maps to nixpkgs attribute" (fun () ->
+    (* "lts" selects julia-bin like the root flake: julia-lts (1.10.x)
+       is flagged insecure upstream and refuses to evaluate. *)
+    Nix_generator.julia_attr_of_version "lts" = "julia-bin"
+    && Nix_generator.julia_attr_of_version "stable" = "julia-bin"
+    && Nix_generator.julia_attr_of_version "bin" = "julia-bin"
+    && Nix_generator.julia_attr_of_version "1.13" = "julia_113"
+    && Nix_generator.julia_attr_of_version "1.12.7" = "julia_112"
+    && Nix_generator.julia_attr_of_version "1.10" = "julia_110");
 
   test_pm "generate project flake with uv Python resolver" (fun () ->
     let flake = Nix_generator.generate_project_flake
@@ -2375,7 +2386,7 @@ workspace = "python"
     && has "r-env = (pkgs.rWrapper.override {"
     && not (has "rGitPkgs")
     && has "py-env = pkgs.python314;"
-    && has "juliaPkg = pkgs.julia-lts;"
+    && has "juliaPkg = pkgs.julia-bin;"
     && not (has "withPackages")
     && not (has "symlinkJoin")
     (* Companion paths and hooks stay: adding any dep restores full envs. *)

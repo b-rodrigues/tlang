@@ -931,7 +931,7 @@ min_version = "0.51.0"
   Printf.printf "Coverage — Pipeline helpers:\n";
   test_case "nix_utils quoting and op rendering behave as expected" (fun () ->
     Nix_utils.op_to_string Formula = "~"
-    && Nix_utils.shell_single_quote "a'b" = "'a'\"\\'\"'b'"
+    && Nix_utils.shell_single_quote "a'b" = "'a'\\''b'"
     && Nix_utils.nix_double_quote "a\"$\n" = "\"a\\\"\\$\\n\""
   );
   test_case "builder_utils filesystem and command helpers work" (fun () ->
