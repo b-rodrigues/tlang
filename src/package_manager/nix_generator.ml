@@ -62,6 +62,26 @@ let uv_venv_wrapper_nix venv_var =
   "        };\n"
 
 
+(* Nixpkgs attribute for a Julia version string from tproject.toml
+   ([jl-dependencies].version, default "lts").
+   "lts" maps to julia-bin, matching the root flake: julia-lts (1.10.x)
+   is flagged insecure upstream (vendored MbedTLS/curl) and refuses to
+   evaluate without an explicit permittedInsecurePackages allowance, so
+   emitted flakes must not select it. "stable"/"bin" select the same
+   stable binary build. Dotted versions select the versioned attribute
+   ("1.13" -> julia_113). *)
+let julia_attr_of_version v =
+  match String.lowercase_ascii (String.trim v) with
+  | "lts" | "stable" | "bin" -> "julia-bin"
+  | _ ->
+    let parts = List.filter (fun s -> s <> "")
+      (String.split_on_char '.' v) in
+    let digits = match parts with
+      | a :: b :: _ -> a ^ b
+      | [a] -> a
+      | [] -> v in
+    "julia_" ^ digits
+
 let julia_depot_sandbox_hook =
   "            # Create a local Julia depot directory for sandbox guards\n\
    \            julia_depot_dir=\"$PWD/.t_julia_depot\"\n\
@@ -458,7 +478,7 @@ let generate_project_flake
   end;
   Buffer.add_string buf "\n";
   Buffer.add_string buf "        # Julia environment\n";
-  let jl_attr = if jl_version = "lts" then "julia-lts" else "julia_" ^ (String.map (function '.' -> '_' | c -> c) jl_version) in
+  let jl_attr = julia_attr_of_version jl_version in
   if use_jl then begin
   let jl_pkgs_str = " [ " ^ (String.concat " " (List.map (fun p -> "\"" ^ p ^ "\"") jl_deps)) ^ " ]" in
   Printf.bprintf buf "        juliaPkg = pkgs.%s.withPackages%s;\n" jl_attr jl_pkgs_str;
@@ -697,7 +717,7 @@ let generate_package_flake
   Buffer.add_string buf "            t-lang.packages.${system}.default\n";
   Buffer.add_string buf "            t-lang.packages.${system}.tlang-julia-path\n";
   Buffer.add_string buf (Printf.sprintf "            (pkgs.%s.withPackages [ %s ])\n"
-    "julia-lts" (String.concat " " (List.map (fun p -> "\"" ^ p ^ "\"") jl_deps)));
+    (julia_attr_of_version "lts") (String.concat " " (List.map (fun p -> "\"" ^ p ^ "\"") jl_deps)));
   if effective_use_atelier then Buffer.add_string buf "            atelier.packages.${system}.default\n";
   if latex_pkgs <> [] then Buffer.add_string buf "            latex-env\n";
   List.iter (fun dep ->
