@@ -14,7 +14,7 @@ Simulations in Julia, ML in Python, statistics in R — or the exact opposite. I
 
 A language for the LLM era, T is designed to be piloted by both humans and AI models. It gives you one hermetic dependency graph where your tools communicate without glue and execute consistently through space and time: on your laptop today, on a cluster tomorrow, and five years from now without bitrot.
 
-**Status:** Version 0.56.2 "L'Empire du ruban rouge".
+**Status:** Version 0.57.0 "La Menace".
 
 ---
 
@@ -463,7 +463,7 @@ Now that you have your first project set up and understand the folder structure,
 
 # T Language Overview
 
-> **Version**: 0.56.2
+> **Version**: 0.57.0
 
 T is a functional programming language designed for declarative, tabular data manipulation. It combines the pipeline-driven style of R's tidyverse with OCaml's type discipline, producing a small, focused language for data wrangling and basic statistics.
 
@@ -9869,9 +9869,12 @@ Now that you can work with numerical arrays, explore statistical modeling and re
 
 # Changelog
 
-## Unreleased
+## [0.57.0] - 2026-12-04
 
 ### New features
+- **Julia 1.13 toolchain (`julia-bin`)**: the development shell and all generated project, package, and pipeline flakes now use `julia-bin` (Julia 1.13) instead of `julia-lts` (1.10, flagged insecure upstream and uninstallable without an explicit allowance). Dotted `version` values in `tproject.toml` resolve to the matching versioned attribute (`1.13` → `julia_113`). The `jl-package` manifest pins were re-synced to the new depot (JSON 0.21 → 1.13, Parsers 2.8 → 3.0, new StructUtils pin).
+- **Nix snapshot 2026-11-30**: `rstats-on-nix/nixpkgs` moves from 2026-09-23 to 2026-11-30 with the `uv2nix` pin refreshed. The Python LightGBM packaging on the new snapshot is repaired in-house (sources relocated so the wheel ships complete).
+- **Temporary Julia ONNX removal**: `ONNXRunTime`/`ONNX` are out of the dev-shell Julia set while `microsoft/onnxruntime` stays private during the upstream supply-chain investigation (its release archives return 404, so the Julia depot cannot fetch them). Native ONNX scoring and Python `onnxruntime` are unaffected; the packages return with a one-line revert once Microsoft restores the repository.
 
 - **Cross-runtime model metrics leaderboard (`pipeline_metrics`, `pipeline_metrics_markdown`)**: `pipeline_metrics(p)` queries all model nodes across R, Python, and Julia from the latest `_pipeline/` build log and merges their `foreign_meta` sidecars into an aligned DataFrame. Base columns (`name`, `runtime`, `kind`, `task`, `method`, `n_obs`, `n_features`, `status`) are joined with one numeric column per metric key (such as `aic`, `bic`, `loglik`, `rmse`, `r_squared`, `mae`), sorted alphabetically with `NA` where a model does not report a metric. Metric keys colliding with base columns are safely prefixed (`metric_*`). Supports optional filtering by `task` (`"time_series"`, `"regression"`, `"classification"`) and sorting by `sort_by` (`"aic"`, `"n_obs"`, etc.) with `descending = true|false`. `pipeline_metrics_markdown(p)` renders the leaderboard as a GitHub-Flavored Markdown table for automated pipeline reports and documentation.
 - **Companion frame & lineage helpers**: Added `pipeline_to_frame`, `pipeline_config_to_frame`, and graph lineage helpers (`parents`, `children`, `ancestors`, `descendants`) to the R, Python, and Julia companion packages (`r-package`, `py-package`, `jl-package`).
@@ -23010,7 +23013,7 @@ my_stats = { git = "https://github.com/user/my-stats", tag = "v0.1.0" }
 data_utils = { git = "https://github.com/user/data-utils", tag = "v0.2.0" }
 
 [t]
-min_version = "0.56.2"
+min_version = "0.57.0"
 ```
 
 > **Important**: `[dependencies]` entries **must** be `{ git, tag }` inline tables pointing to T packages. Version-constraint strings (e.g. `tlang = ">=0.52.0"`) and array values (e.g. `python = ["polars"]`) are **not valid** and will produce a hard error from `t update`. To declare runtime-language packages, use the dedicated sections:
@@ -40120,7 +40123,7 @@ Every T project is a **Nix flake**:
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-23.11";
-    tlang.url = "github:b-rodrigues/tlang/v0.56.2";
+    tlang.url = "github:b-rodrigues/tlang/v0.57.0";
   };
 
   outputs = { self, nixpkgs, tlang }: {
@@ -40245,7 +40248,7 @@ intent {
   ],
   
   environment: {
-    t_version: "0.56.2",
+    t_version: "0.57.0",
     nix_revision: "abc123",
     run_date: "2024-01-15"
   }
@@ -40289,7 +40292,7 @@ my-analysis/
   
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-23.11";
-    tlang.url = "github:b-rodrigues/tlang/v0.56.2";
+    tlang.url = "github:b-rodrigues/tlang/v0.57.0";
   };
   
   outputs = { self, nixpkgs, tlang }: {

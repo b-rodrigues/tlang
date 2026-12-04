@@ -1,9 +1,12 @@
 # Changelog
 
-## Unreleased
+## [0.57.0] - 2026-12-04
 
 ### New features
 
+- **Julia 1.13 toolchain (`julia-bin`)**: the development shell and all generated project, package, and pipeline flakes now use `julia-bin` (Julia 1.13) instead of `julia-lts` (1.10, flagged insecure upstream and uninstallable without an explicit allowance). Dotted `version` values in `tproject.toml` resolve to the matching versioned attribute (`1.13` → `julia_113`). The `jl-package` manifest pins were re-synced to the new depot (JSON 0.21 → 1.13, Parsers 2.8 → 3.0, new StructUtils pin).
+- **Nix snapshot 2026-11-30**: `rstats-on-nix/nixpkgs` moves from 2026-09-23 to 2026-11-30 with the `uv2nix` pin refreshed. The Python LightGBM packaging on the new snapshot is repaired in-house (sources relocated so the wheel ships complete).
+- **Temporary Julia ONNX removal**: `ONNXRunTime`/`ONNX` are out of the dev-shell Julia set while `microsoft/onnxruntime` stays private during the upstream supply-chain investigation (its release archives return 404, so the Julia depot cannot fetch them). Native ONNX scoring and Python `onnxruntime` are unaffected; the packages return with a one-line revert once Microsoft restores the repository.
 - **Cross-runtime model metrics leaderboard (`pipeline_metrics`, `pipeline_metrics_markdown`)**: `pipeline_metrics(p)` queries all model nodes across R, Python, and Julia from the latest `_pipeline/` build log and merges their `foreign_meta` sidecars into an aligned DataFrame. Base columns (`name`, `runtime`, `kind`, `task`, `method`, `n_obs`, `n_features`, `status`) are joined with one numeric column per metric key (such as `aic`, `bic`, `loglik`, `rmse`, `r_squared`, `mae`), sorted alphabetically with `NA` where a model does not report a metric. Metric keys colliding with base columns are safely prefixed (`metric_*`). Supports optional filtering by `task` (`"time_series"`, `"regression"`, `"classification"`) and sorting by `sort_by` (`"aic"`, `"n_obs"`, etc.) with `descending = true|false`. `pipeline_metrics_markdown(p)` renders the leaderboard as a GitHub-Flavored Markdown table for automated pipeline reports and documentation.
 - **Companion frame & lineage helpers**: Added `pipeline_to_frame`, `pipeline_config_to_frame`, and graph lineage helpers (`parents`, `children`, `ancestors`, `descendants`) to the R, Python, and Julia companion packages (`r-package`, `py-package`, `jl-package`).
 - **T Language Server Protocol enhancements (`t-lsp`)**:
