@@ -118,7 +118,7 @@ let column_of_json (j : Yojson.Safe.t) : (column_contract, string) result =
       let in_set =
         match List.assoc_opt "in_set" pairs with
         | Some (`List xs) ->
-            Some (List.filter_map (function `String s -> Some s | `Int i -> Some (string_of_int i) | `Float f -> Some (string_of_float f) | _ -> None) xs)
+            Some (List.filter_map (function `String s -> Some s | `Int i -> Some (string_of_int i) | `Float f -> Some (Printf.sprintf "%.15g" f) | _ -> None) xs)
         | _ -> None
       in
       (match str "name", str "type" with
@@ -164,6 +164,13 @@ let invariant_of_json (j : Yojson.Safe.t) : (contract_invariant, string) result 
 let of_json (j : Yojson.Safe.t) : (contract, string) result =
   match j with
   | `Assoc pairs ->
+      let version_res =
+        match List.assoc_opt "schema_version" pairs with
+        | None | Some (`String "1.0") -> Ok ()
+        | Some (`String other) ->
+            Error (Printf.sprintf "Unsupported contract schema_version `%s`. Supported version: 1.0." other)
+        | Some _ -> Error "Contract field `schema_version` must be a string."
+      in
       let name =
         match List.assoc_opt "name" pairs with
         | Some (`String s) when s <> "" -> Some s
@@ -203,9 +210,9 @@ let of_json (j : Yojson.Safe.t) : (contract, string) result =
         | None -> Ok []
         | Some _ -> Error "Contract field `invariants` must be a list."
       in
-      (match policy_res, columns_res, invariants_res with
-       | Error e, _, _ | _, Error e, _ | _, _, Error e -> Error e
-       | Ok c_policy, Ok c_columns, Ok c_invariants ->
+      (match version_res, policy_res, columns_res, invariants_res with
+       | Error e, _, _, _ | _, Error e, _, _ | _, _, Error e, _ | _, _, _, Error e -> Error e
+       | Ok (), Ok c_policy, Ok c_columns, Ok c_invariants ->
            Ok { c_name = name; c_columns; c_invariants; c_policy })
   | _ -> Error "Contract must be a JSON object."
 
@@ -374,19 +381,23 @@ let verify_table ~(authority : string) (c : contract) (tbl : Arrow_table.t) : ve
             | None ->
                 (false, Printf.sprintf "Column `%s` has no recorded schema type." col_label, None)
             | Some arrow_ty ->
-                (match arrow_type_to_contract_type arrow_ty with
-                 | None ->
-                     (false, Printf.sprintf "Column `%s` has a non-tabular Arrow type." col_label, None)
-                 | Some actual_type ->
-                     (contract_type_matches ~expected:col.cc_type ~actual:actual_type,
-                      Printf.sprintf "Column `%s` type is %s (expected %s)." col_label actual_type col.cc_type,
-                      Some actual_type))
+                (match arrow_ty with
+                 | Arrow_table.ArrowNA ->
+                     (false, Printf.sprintf "Column `%s` is all-NA (cannot confirm type `%s`)." col_label col.cc_type, Some "na")
+                 | _ ->
+                     (match arrow_type_to_contract_type arrow_ty with
+                      | None ->
+                          (false, Printf.sprintf "Column `%s` has a non-tabular Arrow type." col_label, None)
+                      | Some actual_type ->
+                          (contract_type_matches ~expected:col.cc_type ~actual:actual_type,
+                           Printf.sprintf "Column `%s` type is %s (expected %s)." col_label actual_type col.cc_type,
+                           Some actual_type)))
           in
           let (type_ok, type_msg, actual_type) = type_check in
           add ("column:" ^ col_label ^ ":type") type_ok type_msg
             (Some col.cc_type) actual_type;
           let na_count = Array.fold_left (fun acc s -> if is_none s then acc + 1 else acc) 0 scalars in
-          if not col.cc_na_allowed then
+          if not col.cc_na_allowed then begin
             let na_msg =
               if na_count = 0 then
                 Printf.sprintf "Column `%s` has no NA values." col_label
@@ -394,7 +405,8 @@ let verify_table ~(authority : string) (c : contract) (tbl : Arrow_table.t) : ve
                 Printf.sprintf "Column `%s` contains %d NA value(s) but na_allowed = false." col_label na_count
             in
             add ("column:" ^ col_label ^ ":na_allowed") (na_count = 0)
-              na_msg (Some "0 NA") (Some (string_of_int na_count));
+              na_msg (Some "0 NA") (Some (string_of_int na_count))
+          end;
           if col.cc_unique then begin
             let seen = Hashtbl.create 16 in
             let dup = ref None in
@@ -579,10 +591,13 @@ let is_likely_text s =
   len > 0 && loop 0
 
 let detect_format path : (string, string) result =
-  match read_prefix path 32 with
+  match read_prefix path 512 with
   | None -> Error (Printf.sprintf "Cannot read artifact `%s`." path)
   | Some p when String.starts_with ~prefix:"ARROW1" p -> Ok "ipc"
   | Some p when String.starts_with ~prefix:"PAR1" p -> Ok "parquet"
+  | Some p when String.length p >= 4
+                && p.[0] = '\xff' && p.[1] = '\xff' && p.[2] = '\xff' && p.[3] = '\xff' ->
+      Error "Artifact appears to be an Arrow IPC stream (not Arrow IPC file format). Use Arrow IPC file format (^ipc) for contract verification."
   | Some p when String.length p >= 2 && p.[0] = '\x1f' && p.[1] = '\x8b' ->
       Error "Artifact is gzip-compressed (for example an R RDS file), which is not supported for tabular contract verification. Use ^ipc, ^parquet, ^csv, or ^json."
   | Some p when String.starts_with ~prefix:"TLANG_SERIALIZED:" p ->
@@ -612,15 +627,33 @@ let load_json_table path : (Arrow_table.t, string) result =
            match Yojson.Safe.from_string raw with
            | `List rows -> rows
            | `Assoc pairs ->
-               (* Either a list of row objects under a known key, or a column map. *)
-               let all_lists = pairs <> [] && List.for_all (fun (_, v) -> match v with `List _ -> true | _ -> false) pairs in
-               if all_lists then
-                 let n = List.fold_left (fun acc (_, v) -> match v with `List xs -> max acc (List.length xs) | _ -> acc) 0 pairs in
-                 List.init n (fun i ->
-                   `Assoc (List.map (fun (k, v) ->
-                     let cell = match v with `List xs -> (match List.nth_opt xs i with Some x -> x | None -> `Null) | _ -> `Null in
-                     (k, cell)) pairs))
-               else [ `Assoc pairs ]
+               (* Treat as a column map only when there are at least 2 keys and
+                  every value is an equal-length list of scalars (so a single-row
+                  record like {"tags": ["a", "b"]} stays a 1-row table). *)
+               let is_scalar = function `List _ | `Assoc _ -> false | _ -> true in
+               let col_map_len =
+                 match pairs with
+                 | _ :: _ :: _ ->
+                     let lengths =
+                       List.filter_map (fun (_, v) ->
+                         match v with
+                         | `List xs when List.for_all is_scalar xs -> Some (List.length xs)
+                         | _ -> None) pairs
+                     in
+                     if List.length lengths = List.length pairs then
+                       match lengths with
+                       | first :: rest when List.for_all (( = ) first) rest -> Some first
+                       | _ -> None
+                     else None
+                 | _ -> None
+               in
+               (match col_map_len with
+                | Some n ->
+                    List.init n (fun i ->
+                      `Assoc (List.map (fun (k, v) ->
+                        let cell = match v with `List xs -> (match List.nth_opt xs i with Some x -> x | None -> `Null) | _ -> `Null in
+                        (k, cell)) pairs))
+                | None -> [ `Assoc pairs ])
            | `Null -> []
            | other -> [ other ]
          in

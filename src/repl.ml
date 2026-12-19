@@ -2075,7 +2075,11 @@ let () =
       | [] -> Ok (node, runtime, phase, pre_evidence, out_contract, artifact, List.rev in_contracts, List.rev deps, format, output)
       | "--node" :: v :: tl -> parse_opts (Some v) runtime phase pre_evidence out_contract artifact in_contracts deps format output tl
       | "--runtime" :: v :: tl -> parse_opts node (Some v) phase pre_evidence out_contract artifact in_contracts deps format output tl
-      | "--phase" :: v :: tl -> parse_opts node runtime v pre_evidence out_contract artifact in_contracts deps format output tl
+      | "--phase" :: v :: tl ->
+          (match v with
+           | "pre" | "post" | "all" ->
+               parse_opts node runtime v pre_evidence out_contract artifact in_contracts deps format output tl
+           | _ -> Error (Printf.sprintf "Invalid `--phase` value `%s`. Valid values: pre, post, all." v))
       | "--pre-evidence" :: v :: tl -> parse_opts node runtime phase (Some v) out_contract artifact in_contracts deps format output tl
       | "--out-contract" :: v :: tl -> parse_opts node runtime phase pre_evidence (Some v) artifact in_contracts deps format output tl
       | "--artifact" :: v :: tl -> parse_opts node runtime phase pre_evidence out_contract (Some v) in_contracts deps format output tl
@@ -2244,8 +2248,54 @@ let () =
                | Some pre_path, [], `Assoc pairs ->
                    (match load_pre_evidence_inputs pre_path with
                     | Some pre_inputs ->
+                        let input_ver_status = function
+                          | `Assoc ps ->
+                              (match List.assoc_opt "verification" ps with
+                               | Some (`Assoc vs) ->
+                                   (match List.assoc_opt "status" vs with
+                                    | Some (`String s) -> s
+                                    | _ -> "unverified")
+                               | _ -> "unverified")
+                          | _ -> "unverified"
+                        in
+                        let input_has_checks = function
+                          | `Assoc ps ->
+                              (match List.assoc_opt "verification" ps with
+                               | Some (`Assoc vs) ->
+                                   (match List.assoc_opt "checks" vs with
+                                    | Some (`List (_ :: _)) -> true
+                                    | _ -> false)
+                               | _ -> false)
+                          | _ -> false
+                        in
+                        let pre_failed = List.exists (fun j -> input_ver_status j = "fail") pre_inputs in
+                        let pre_checked = List.exists input_has_checks pre_inputs in
+                        let base_status =
+                          match List.assoc_opt "status" pairs with
+                          | Some (`String s) -> s
+                          | _ -> "unverified"
+                        in
+                        let base_authority =
+                          match List.assoc_opt "authority" pairs with
+                          | Some (`String s) -> s
+                          | _ -> "assumed"
+                        in
+                        let merged_status =
+                          if pre_failed || base_status = "fail" then "fail"
+                          else if base_status = "pass" || pre_checked then "pass"
+                          else "unverified"
+                        in
+                        let merged_authority =
+                          if pre_checked || base_authority = "t_verified" then "t_verified"
+                          else base_authority
+                        in
                         let merged =
-                          List.map (fun (k, v) -> if k = "inputs" then (k, `List pre_inputs) else (k, v)) pairs
+                          List.map (fun (k, v) ->
+                            if k = "inputs" then (k, `List pre_inputs)
+                            else if k = "status" then (k, `String merged_status)
+                            else if k = "authority" then (k, `String merged_authority)
+                            else (k, v)
+                          ) pairs
                         in
                         `Assoc merged
                     | None -> base)

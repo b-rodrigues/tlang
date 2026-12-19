@@ -645,6 +645,60 @@ let check_pipeline_schemas ?(hydrate_foreign=false) ~(file : string) (p : pipeli
             if s <> [] then Some s else None
         | _ -> None
       in
+      (* If a native T node has both a statically inferred schema and an
+         out_contract, verify that the declared contract agrees with what T
+         inferred instead of silently discarding the inferred schema. *)
+      (match out_contract_schema with
+       | Some contract_cols when inferred_schema <> [] && not is_foreign_runtime ->
+           List.iter (fun (col : schema_col) ->
+             match List.find_opt (fun sc -> sc.sc_name = col.sc_name) inferred_schema with
+             | None ->
+                 diagnostics := (Diagnostics.{
+                   diag_id = Diagnostics.gen_id ();
+                   diag_error_class = Contract_mismatch;
+                   diag_severity = Error;
+                   diag_phase = Schema;
+                   diag_node_id = Some name;
+                   diag_node_lang = None;
+                   diag_file = Some file;
+                   diag_line = None;
+                   diag_column = None;
+                   diag_end_line = None;
+                   diag_end_column = None;
+                   diag_message = Printf.sprintf
+                     "Node `%s` out_contract declares column `%s`, which is missing from its inferred schema (available: %s)."
+                     name col.sc_name (String.concat ", " (schema_names inferred_schema));
+                   diag_expected = None;
+                   diag_actual = None;
+                   diag_caused_by = [];
+                   diag_suggested_fix = Diagnostics.no_fix;
+                 } : Diagnostics.diagnostic) :: !diagnostics
+             | Some sc ->
+                 (match col.sc_type, sc.sc_type with
+                  | Some expected_ty, Some actual_ty
+                    when not (Contract.contract_type_matches ~expected:expected_ty ~actual:actual_ty) ->
+                      diagnostics := (Diagnostics.{
+                        diag_id = Diagnostics.gen_id ();
+                        diag_error_class = Contract_mismatch;
+                        diag_severity = Error;
+                        diag_phase = Schema;
+                        diag_node_id = Some name;
+                        diag_node_lang = None;
+                        diag_file = Some file;
+                        diag_line = None;
+                        diag_column = None;
+                        diag_end_line = None;
+                        diag_end_column = None;
+                        diag_message = Printf.sprintf
+                          "Node `%s` out_contract declares column `%s` as `%s`, but its inferred type is `%s`."
+                          name col.sc_name expected_ty actual_ty;
+                        diag_expected = Some expected_ty;
+                        diag_actual = Some actual_ty;
+                        diag_caused_by = [];
+                        diag_suggested_fix = Diagnostics.no_fix;
+                      } : Diagnostics.diagnostic) :: !diagnostics
+                  | _ -> ())) contract_cols
+       | _ -> ());
       let output_schema =
         match out_contract_schema with
         | Some cols ->
@@ -806,6 +860,11 @@ let check_pipeline_schemas ?(hydrate_foreign=false) ~(file : string) (p : pipeli
     if in_contracts <> [] then begin
       let deps = dep_of name in
       List.iter (fun (dep_opt, consumer) ->
+        if consumer.c_invariants <> [] then
+          add_contract_diag name
+            (Printf.sprintf
+               "Node `%s` has relational invariants inside `in_contract`, which are ignored at runtime. Put relational invariants on the producer's `out_contract` (or a separate contract without invariants for `in_contract`)."
+               name);
         let producer_name =
           match dep_opt with
           | Some d -> Some d
@@ -850,17 +909,21 @@ let check_pipeline_schemas ?(hydrate_foreign=false) ~(file : string) (p : pipeli
       ) in_contracts
     end
   ) p.p_in_contracts;
-  (* Also validate that contract invariants name real sibling nodes. *)
+  (* Also validate that contract invariants name direct dependencies of the node. *)
   List.iter (fun (name, contract_opt) ->
     match contract_opt with
     | None -> ()
     | Some c ->
+        let deps = dep_of name in
         List.iter (function
           | InvRowCountPreserved { from_node = Some src }
           | InvKeysSubsetOf { from_node = Some src; _ } ->
               if not (List.mem src node_names) then
                 add_contract_diag name
                   (Printf.sprintf "Contract invariant on node `%s` references unknown node `%s`." name src)
+              else if not (List.mem src deps) then
+                add_contract_diag name
+                  (Printf.sprintf "Contract invariant on node `%s` references `%s`, which is not a direct dependency of `%s`." name src name)
           | _ -> ()) c.c_invariants
   ) p.p_out_contracts;
   !contract_diags @ !diagnostics

@@ -38,8 +38,8 @@
     <a href="https://github.com/b-rodrigues/tlang">GitHub</a>
 </nav>
 <div class="container">
-<h1 id="node-level-contracts-verification-design-brainstorm">Node-Level
-Contracts &amp; Verification (Design Brainstorm)</h1>
+<h1 id="node-level-contracts-verification-design">Node-Level Contracts
+&amp; Verification (Design)</h1>
 <blockquote>
 <p><strong>Status:</strong> Implemented (Stages 1–4): contract model
 &amp; canonical JSON, static <code>t check --schema</code> entailment
@@ -501,12 +501,12 @@ implementation with highest trust.</td>
 </tr>
 <tr>
 <td><strong>4. Introspection &amp; provenance integration</strong></td>
-<td>Surface evidence in <code>explain(p.node)</code>,
-<code>pipeline_overview()</code>, <code>t-lsp</code> hover, and
+<td>Surface evidence in <code>explain(p.node)</code> and
 <code>t provenance</code> (RO-Crate / SBOM); unify
 <code>r_save_meta</code>/<code>py_save_meta</code>/<code>jl_save_meta</code>
 DataFrame metadata (<code>columns</code>, <code>dtypes</code>,
-<code>na_counts</code>).</td>
+<code>na_counts</code>). (<code>pipeline_overview()</code> and
+<code>t-lsp</code> hover integration remain follow-ups.)</td>
 <td>End-to-end observability and auditable provenance.</td>
 </tr>
 <tr>

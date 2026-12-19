@@ -53,14 +53,20 @@ let make_col_contract_result named_args =
         (Printf.sprintf "Function `col` received unknown named argument `%s`. Supported arguments: %s."
            name (String.concat ", " allowed_named)))
   | None ->
-      let type_value =
-        match find_named "type" named_args with
-        | Some v -> Some v
-        | None -> (match positionals named_args with v :: _ -> Some v | [] -> None)
+      let pos = positionals named_args in
+      let named_type = find_named "type" named_args in
+      let type_res =
+        match named_type, pos with
+        | Some v, [] -> Ok v
+        | Some _, extra ->
+            Error (Error.arity_error_named "col" 1 (1 + List.length extra))
+        | None, [v] -> Ok v
+        | None, [] -> Error (Error.arity_error_named "col" 1 0)
+        | None, extra -> Error (Error.arity_error_named "col" 1 (List.length extra))
       in
-      match type_value with
-      | None -> Error (Error.arity_error_named "col" 1 0)
-      | Some v ->
+      match type_res with
+      | Error e -> Error e
+      | Ok v ->
           let raw_type =
             match v with
             | VString s -> Some s
@@ -204,15 +210,24 @@ let contract_to_json_fn args _env =
 let contract_check_fn args _env =
   match args with
   | [VDataFrame df; VContract c] ->
-      let v = Contract.verify_table ~authority:"t_verified" c df.arrow_table in
-      let checks_val =
-        VList (List.map (fun e -> (None, Serialization.yojson_to_value (Contract.check_entry_json e))) v.ver_checks)
+      let mat_res =
+        try Ok (Arrow_table.materialize df.arrow_table)
+        with Arrow_table.MaterializeError msg -> Error msg
       in
-      VDict [
-        ("status", VString v.ver_status);
-        ("authority", VString v.ver_authority);
-        ("checks", checks_val);
-      ]
+      (match mat_res with
+       | Error msg ->
+           Error.value_error
+             (Printf.sprintf "Function `contract_check` could not materialize DataFrame: %s" msg)
+       | Ok tbl ->
+           let v = Contract.verify_table ~authority:"t_verified" c tbl in
+           let checks_val =
+             VList (List.map (fun e -> (None, Serialization.yojson_to_value (Contract.check_entry_json e))) v.ver_checks)
+           in
+           VDict [
+             ("status", VString v.ver_status);
+             ("authority", VString v.ver_authority);
+             ("checks", checks_val);
+           ])
   | [VDataFrame _; other] ->
       Error.type_error
         (Printf.sprintf "Function `contract_check` expects a Contract as second argument, got %s."

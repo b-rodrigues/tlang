@@ -462,6 +462,144 @@ let run_tests pass_count fail_count failures _eval_string eval_string_env test t
           | _ -> false)
      | None -> false);
 
+  (* ---- Review regressions: #1 nullable checks, #3 uncontracted cleanliness,
+          #5 IPC stream, #6 JSON single-row & ArrowNA, #7 non-dep/in_contract invariants,
+          #8 extra positional on col, #9 T out_contract vs inferred, #11 no to_pandas,
+          #13 float in_set formatting, schema_version validation ---- *)
+  let nullable_rules : contract = {
+    c_name = None;
+    c_columns = [
+      { cc_name = "id"; cc_type = "int"; cc_na_allowed = true;
+        cc_min = Some 1.0; cc_max = Some 5.0; cc_in_set = None; cc_unique = true };
+      { cc_name = "grp"; cc_type = "string"; cc_na_allowed = true;
+        cc_min = None; cc_max = None; cc_in_set = Some ["low"; "high"]; cc_unique = false };
+    ];
+    c_invariants = []; c_policy = PolicyStrict;
+  } in
+  let tbl_nullable_dup = Arrow_table.create [
+    ("id", Arrow_table.IntColumn [| Some 1; Some 1; None |]);
+    ("grp", Arrow_table.StringColumn [| Some "low"; None; Some "high" |]);
+  ] 3 in
+  let v_dup = Contract.verify_table ~authority:"t_verified" nullable_rules tbl_nullable_dup in
+  check "nullable column still enforces unique"
+    (v_dup.ver_status = "fail"
+     && List.exists (fun chk -> chk.Contract.chk_name = "column:id:unique" && not chk.chk_passed) v_dup.ver_checks);
+  let tbl_nullable_set = Arrow_table.create [
+    ("id", Arrow_table.IntColumn [| Some 1; None |]);
+    ("grp", Arrow_table.StringColumn [| Some "bad"; None |]);
+  ] 2 in
+  let v_set = Contract.verify_table ~authority:"t_verified" nullable_rules tbl_nullable_set in
+  check "nullable column still enforces in_set"
+    (v_set.ver_status = "fail"
+     && List.exists (fun chk -> chk.Contract.chk_name = "column:grp:in_set" && not chk.chk_passed) v_set.ver_checks);
+  let tbl_nullable_bounds = Arrow_table.create [
+    ("id", Arrow_table.IntColumn [| Some 99; None |]);
+    ("grp", Arrow_table.StringColumn [| Some "low"; None |]);
+  ] 2 in
+  let v_bnd = Contract.verify_table ~authority:"t_verified" nullable_rules tbl_nullable_bounds in
+  check "nullable column still enforces min/max bounds"
+    (v_bnd.ver_status = "fail"
+     && List.exists (fun chk -> chk.Contract.chk_name = "column:id:bounds" && not chk.chk_passed) v_bnd.ver_checks);
+
+  let tbl_all_na = Arrow_table.create [
+    ("id", Arrow_table.NAColumn 2);
+  ] 2 in
+  let v_all_na = Contract.verify_table ~authority:"t_verified"
+    { nullable_rules with c_columns = [List.hd nullable_rules.c_columns] } tbl_all_na in
+  check "ArrowNA reports all-NA instead of non-tabular"
+    (List.exists (fun chk -> chk.Contract.chk_name = "column:id:type" && has_sub chk.chk_message "all-NA") v_all_na.ver_checks);
+
+  let emitted_plain =
+    Nix_emit_node.emit_node ("plain", node_expr) [] ["plain"] []
+      "T" (mk_e "default") (mk_e "default") [] [] [] [] false None None []
+      [] None ~flake_env_name:None
+  in
+  check "uncontracted node has no contract placeholders or extra blank lines"
+    (not (has_sub emitted_plain "__TLANG_CONTRACT_")
+     && not (has_sub emitted_plain "t verify")
+     && not (has_sub emitted_plain "contract.json")
+     && has_sub emitted_plain "mkdir -p $out\n      t run --unsafe --mode repl node_script.t\n    '';");
+  let literal_expr = Ast.mk_expr (Ast.RawCode { raw_text = "s = \"__TLANG_CONTRACT_POST__\""; raw_identifiers = [] }) in
+  let emitted_lit =
+    Nix_emit_node.emit_node ("lit", literal_expr) [] ["lit"] []
+      "T" (mk_e "default") (mk_e "default") [] [] [] [] false None None []
+      [] (Some good_contract) ~flake_env_name:None
+  in
+  check "user literal __TLANG_CONTRACT_POST__ is untouched"
+    (has_sub emitted_lit "s = \"__TLANG_CONTRACT_POST__\""
+     && has_sub emitted_lit "t verify");
+
+  check "python _tlang_df_meta does not call to_pandas"
+    (let start_i = idx_of emitted_py "def _tlang_df_meta" in
+     let end_i = idx_of emitted_py "def py_save_meta" in
+     start_i >= 0 && end_i > start_i &&
+     let body = String.sub emitted_py start_i (end_i - start_i) in
+     not (has_sub body "to_pandas()"));
+
+  let tmp_dir2 = Filename.temp_file "t_contract_rev_" "" in
+  Sys.remove tmp_dir2;
+  Unix.mkdir tmp_dir2 0o700;
+  let write_tmp2 name content =
+    let p = Filename.concat tmp_dir2 name in
+    let oc = open_out_bin p in
+    output_string oc content;
+    close_out oc;
+    p
+  in
+  let stream_path = write_tmp2 "data.arrows" "\xff\xff\xff\xff\x10\x00\x00\x00" in
+  check "detect_format rejects Arrow IPC stream format"
+    (match Contract.detect_format stream_path with Error msg -> has_sub msg "stream" | Ok _ -> false);
+  let single_row_json = write_tmp2 "one.json" {|{"tags":["a","b"]}|} in
+  check "load_json_table keeps single-row list field as 1 row"
+    (match Contract.load_json_table single_row_json with
+     | Ok tbl -> tbl.Arrow_table.nrows = 1
+     | Error _ -> false);
+  List.iter (fun f -> try Sys.remove (Filename.concat tmp_dir2 f) with _ -> ())
+    (Array.to_list (Sys.readdir tmp_dir2));
+  (try Unix.rmdir tmp_dir2 with _ -> ());
+
+  check "col rejects extra positional argument"
+    (match T_contract.make_col_contract [(None, VString "int"); (None, VBool false)] with
+     | VError e -> e.code = ArityError
+     | _ -> false);
+  check "of_string rejects unsupported schema_version"
+    (match Contract.of_string {|{"schema_version":"9.9","policy":"strict","columns":[],"invariants":[]}|} with
+     | Error msg -> has_sub msg "schema_version"
+     | Ok _ -> false);
+  check "column_of_json formats float 1.0 as 1 for in_set"
+    (match Contract.of_string {|{"schema_version":"1.0","policy":"strict","columns":[{"name":"x","type":"double","na_allowed":true,"in_set":[1.0]}],"invariants":[]}|} with
+     | Ok c -> (match c.c_columns with [col] -> col.cc_in_set = Some ["1"] | _ -> false)
+     | Error _ -> false);
+
+  let inv_non_dep_contract : contract = {
+    c_name = None; c_columns = []; c_policy = PolicyStrict;
+    c_invariants = [ InvRowCountPreserved { from_node = Some "raw" } ];
+  } in
+  let p_inv_non_dep = make_test_pipeline
+    [("raw", raw_node_expr); ("mid", raw_node_expr); ("leaf", raw_node_expr)]
+    [("raw", []); ("mid", ["raw"]); ("leaf", ["mid"])]
+    [("raw", "R"); ("mid", "R"); ("leaf", "R")]
+    [("raw", []); ("mid", []); ("leaf", [])]
+    [("raw", None); ("mid", None); ("leaf", Some inv_non_dep_contract)]
+  in
+  let diags_non_dep = Schema_check.check_pipeline_schemas ~file:"test.t" p_inv_non_dep in
+  check "schema_check rejects invariant from non-direct dependency"
+    (List.exists (fun (d : Diagnostics.diagnostic) ->
+       d.diag_error_class = Diagnostics.Contract_mismatch
+       && has_sub d.diag_message "not a direct dependency") diags_non_dep);
+  let p_in_inv = make_test_pipeline
+    [("raw", raw_node_expr); ("mid", raw_node_expr)]
+    [("raw", []); ("mid", ["raw"])]
+    [("raw", "R"); ("mid", "R")]
+    [("raw", []); ("mid", [(Some "raw", inv_non_dep_contract)])]
+    [("raw", None); ("mid", None)]
+  in
+  let diags_in_inv = Schema_check.check_pipeline_schemas ~file:"test.t" p_in_inv in
+  check "schema_check rejects relational invariants inside in_contract"
+    (List.exists (fun (d : Diagnostics.diagnostic) ->
+       d.diag_error_class = Diagnostics.Contract_mismatch
+       && has_sub d.diag_message "in_contract") diags_in_inv);
+
   (* Test helpers supplied by test_runner are intentionally exercised through env. *)
   let _ = eval_string_env in
   let _ = test in

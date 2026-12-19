@@ -16,6 +16,17 @@ Contracts are first-class T values. They compose with pipeline operations such a
 ## Quick Start
 
 ```t
+clean_schema = contract(
+  columns = [
+    age: col("int", na_allowed = false, min = 0, max = 120),
+    income: col("double", na_allowed = false, min = 0.0),
+    group: col("string", na_allowed = false, in_set = ["low", "mid", "high"]),
+    id: col("int", na_allowed = false, unique = true)
+  ],
+  policy = "strict",
+  name = "clean_schema"
+)
+
 clean_contract = contract(
   columns = [
     age: col("int", na_allowed = false, min = 0, max = 120),
@@ -44,7 +55,7 @@ p = pipeline {
     deps = [clean],
     serializer = ^json,
     deserializer = ^csv,
-    in_contract = [clean: clean_contract]
+    in_contract = [clean: clean_schema]
   )
 }
 ```
@@ -173,7 +184,8 @@ T checks these conditions:
 7. If the consumer sets `min`, the producer must guarantee a lower bound at least as high.
 8. If the consumer sets `max`, the producer must guarantee an upper bound at least as low.
 9. If the consumer sets `in_set`, the producer must declare a set that is a subset of the consumer set.
-10. Each invariant `from` reference names a real sibling node.
+10. Each invariant `from` reference names a direct dependency of that node. Relational invariants belong on `out_contract` (not `in_contract`).
+11. For native T nodes with both a statically inferred schema and an `out_contract`, each declared contract column must exist and have a compatible type.
 
 When the producer has no `out_contract`, T uses the producer's static inferred schema (for example, a native T expression or a hydrated foreign metadata sidecar) to check required columns and types.
 

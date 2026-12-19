@@ -61,20 +61,24 @@ and <code>shn</code> via <code>out_contract</code> and
 (<code>t check --schema</code>)</strong>: Checks producer/consumer
 contract entailment across the DAG (<code>contract_mismatch</code>
 diagnostics in the <code>schema</code> phase) before any Nix build,
-validates <code>in_contract</code> and invariant node references,
-propagates <code>out_contract</code> schemas to downstream nodes, and
-checks <code>in_contract</code> requirements against inferred producer
-schemas when no <code>out_contract</code> is set.</li>
+validates that <code>in_contract</code> and invariant <code>from</code>
+entries name direct dependencies, rejects relational invariants inside
+<code>in_contract</code>, checks native T <code>out_contract</code>
+declarations against statically inferred schemas, propagates
+<code>out_contract</code> schemas to downstream nodes, and checks
+<code>in_contract</code> requirements against inferred producer schemas
+when no <code>out_contract</code> is set.</li>
 <li><strong>T-owned artifact verification
-(<code>t verify</code>)</strong>: Verifies Arrow IPC/Feather, Parquet,
-CSV, and JSON artifacts directly inside Nix node derivations using
-<code>tBin</code> (no extra R, Python, or Julia dependencies required),
-writing <code>$out/contract.json</code> and
+(<code>t verify</code>)</strong>: Verifies Arrow IPC file format,
+Parquet, CSV, and JSON artifacts directly inside Nix node derivations
+using <code>tBin</code> (no extra R, Python, or Julia dependencies
+required), writing <code>$out/contract.json</code> and
 <code>$out/evidence.json</code> sidecars. Supports
-<code>--phase pre|post|all</code>, <code>--pre-evidence</code> merging
-to avoid double-checking inputs, and explicit rejection of unsupported
-binary formats (gzip/RDS, Python pickle, T default binary serialization,
-unknown binaries).</li>
+<code>--phase pre|post|all</code> (validated),
+<code>--pre-evidence</code> merging with recomputed top-level
+<code>status</code>/<code>authority</code>, and explicit rejection of
+unsupported binary formats (Arrow IPC stream, gzip/RDS, Python pickle, T
+default binary serialization, unknown binaries).</li>
 <li><strong>Enforcement policies</strong>: Supports
 <code>"strict"</code> (default; fails the Nix derivation),
 <code>"soft"</code> (writes a <code>VError</code> JSON artifact with
@@ -90,9 +94,9 @@ checks and invariants, recording <code>"status": "unverified"</code> and
 <code>explain(p.node)</code> exposes <code>contract_evidence</code> as
 structured T data (<code>NA</code> when absent).
 <code>contract_check(df, contract)</code> runs the same verifier in the
-REPL and returns structured check dicts. <code>t provenance</code> /
-<code>t_provenance()</code> embeds per-node contract evidence in JSON
-(<code>contract_evidence</code>), RO-Crate
+REPL (materializing lazy frames) and returns structured check dicts.
+<code>t provenance</code> / <code>t_provenance()</code> embeds per-node
+contract evidence in JSON (<code>contract_evidence</code>), RO-Crate
 (<code>contractEvidence</code>), and CycloneDX SBOM
 (<code>tlang:contract_evidence</code>) manifests when
 <code>include_meta = true</code>.</li>
@@ -123,22 +127,35 @@ href="index.html">index.md</a>, <code>README.md</code>, and
 </ul>
 <h3 id="fixes">Fixes</h3>
 <ul>
-<li><strong>Contract checking accuracy</strong>: Enforced
+<li><strong>Contract checking correctness</strong>: Fixed
+<code>verify_table</code> so <code>unique</code>,
+<code>min</code>/<code>max</code>, and <code>in_set</code> checks run
+even when <code>na_allowed = true</code>. Recomputed top-level
+<code>status</code> and <code>authority</code> after merging
+<code>--pre-evidence</code> inputs. Enforced
 <code>producer ⊆ consumer</code> for <code>in_set</code> entailment,
 preserved JSON integers as <code>int</code> rather than coercing to
-<code>double</code>, rejected <code>NaN</code> values and
-non-finite/non-numeric <code>min</code>/<code>max</code> bounds,
-preserved existing node <code>VError</code> artifacts during post-step
+<code>double</code>, kept single-row JSON objects with list fields from
+turning into column maps, handled <code>ArrowNA</code> columns clearly,
+formatted float <code>in_set</code> values with <code>%.15g</code>,
+validated <code>schema_version</code>, rejected <code>NaN</code> values
+and non-finite/non-numeric <code>min</code>/<code>max</code> bounds,
+rejected extra positional arguments to <code>col(...)</code>, preserved
+existing node <code>VError</code> artifacts during post-step
 verification, and stopped user bindings named
 <code>col</code>/<code>contract</code> from being shadowed by the
 special forms.</li>
-<li><strong>Nix and foreign metadata hygiene</strong>: Escaped embedded
-contract JSON for Nix indented strings (<code>${...}</code> and
-<code>'</code>), kept custom-flake variable rewriting out of contract
-JSON, ran the pre-verification step after <code>chmod</code> and
-dependency exports, passed <code>--dep</code> for invariant-only
-<code>out_contract</code>s, fixed Julia <code>jl_save_meta</code> dtype
-helper syntax and case-insensitive matching, and mapped PyArrow
+<li><strong>Nix and foreign metadata hygiene</strong>: Removed extra
+blank lines for nodes without contracts (so uncontracted derivation
+hashes stay unchanged), matched contract injection markers uniquely from
+the edges, escaped embedded contract JSON for Nix indented strings
+(<code>${...}</code> and <code>'</code>), kept custom-flake variable
+rewriting out of contract JSON, ran the pre-verification step after
+<code>chmod</code> and dependency exports, passed <code>--dep</code> for
+invariant-only <code>out_contract</code>s, removed the Python
+<code>to_pandas()</code> fallback copy in <code>_tlang_df_meta</code>,
+fixed Julia <code>jl_save_meta</code> dtype helper syntax and
+case-insensitive matching, and mapped PyArrow
 <code>date32</code>/<code>date64</code> to <code>"date"</code>.</li>
 <li><strong>Cache invalidation notice</strong>: Updating
 <code>r_save_meta</code>, <code>py_save_meta</code>, and

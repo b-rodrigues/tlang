@@ -3520,8 +3520,8 @@ def _tlang_norm_dtype(raw):
 
 def _tlang_df_meta(obj, meta):
     try:
-        if (not hasattr(obj, "columns")) and hasattr(obj, "to_pandas"):
-            obj = obj.to_pandas()
+        if not hasattr(obj, "columns"):
+            return
         cols = [str(c) for c in list(obj.columns)]
         meta["columns"] = cols
         dtypes = None
@@ -6498,7 +6498,7 @@ EOF
       cp -r $src/* . || true
       chmod -R u+w .
 %s
-__CONTRACT_PRE__
+__TLANG_CONTRACT_PRE__
       cat << EOF > node_script.%s
 %s
 EOF
@@ -6519,30 +6519,36 @@ EOF
 %s
       mkdir -p $out
       %s
-__CONTRACT_POST__
+__TLANG_CONTRACT_POST__
     '';
   };
  |} name name deps_inputs ld_extra src_block env_var_block deps_nix_attrs deps_exports ext runtime_base_packages error_injection visualization_injection json_injection csv_injection ipc_injection parquet_injection pmml_injection onnx_injection pickle_injection imports_echo source_files hoisted_imports deps_script_lines quarto_read_node_substitutions assign_script_lines run_cmd
   in
-  let replace_literal s needle repl =
+  let replace_edge_literal ~from_end s needle repl =
     let n = String.length needle in
-    let buf = Buffer.create (String.length s) in
-    let i = ref 0 in
-    while !i < String.length s do
-      if !i + n <= String.length s && String.sub s !i n = needle then begin
-        Buffer.add_string buf repl;
-        i := !i + n
-      end else begin
-        Buffer.add_char buf s.[!i];
-        incr i
-      end
-    done;
-    Buffer.contents buf
+    let slen = String.length s in
+    let rec find_first i =
+      if i + n > slen then None
+      else if String.sub s i n = needle then Some i
+      else find_first (i + 1)
+    in
+    let rec find_last i =
+      if i < 0 then None
+      else if String.sub s i n = needle then Some i
+      else find_last (i - 1)
+    in
+    let idx = if from_end then find_last (slen - n) else find_first 0 in
+    match idx with
+    | None -> s
+    | Some i ->
+        String.sub s 0 i ^ repl ^ String.sub s (i + n) (slen - i - n)
   in
   let replace_contract_placeholders s =
+    let pre_repl = if contract_pre_block = "" then "" else "\n" ^ contract_pre_block in
+    let post_repl = if contract_post_block = "" then "" else "\n" ^ contract_post_block in
     s
-    |> (fun x -> replace_literal x "__CONTRACT_PRE__" contract_pre_block)
-    |> (fun x -> replace_literal x "__CONTRACT_POST__" contract_post_block)
+    |> (fun x -> replace_edge_literal ~from_end:false x "\n__TLANG_CONTRACT_PRE__" pre_repl)
+    |> (fun x -> replace_edge_literal ~from_end:true x "\n__TLANG_CONTRACT_POST__" post_repl)
   in
   match flake_env_name with
   | None -> replace_contract_placeholders output
