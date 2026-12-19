@@ -505,6 +505,8 @@ let static_pipeline_for_doctor ~project_root nodes =
     p_patterns = [];
     p_iterations = [];
     p_flakes = [];
+    p_in_contracts = [];
+    p_out_contracts = [];
     p_provenance = [];
   }
 

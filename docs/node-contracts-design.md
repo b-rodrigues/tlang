@@ -1,0 +1,159 @@
+# Node-Level Contracts & Verification (Design Brainstorm)
+
+> **Status:** Implemented (Stages 1–4): contract model & canonical JSON, static `t check --schema` entailment with `contract_mismatch`, T-owned `t verify` inside Nix derivations with `contract.json`/`evidence.json`, metadata sidecar unification (`columns`/`dtypes`/`na_counts`), and provenance/explain evidence integration. Stages 5–6 remain future work. See the [user guide](node-contracts.md).
+> This document captures an architectural brainstorm for adding node-level contracts, verification evidence, and trust-aware provenance to T pipelines, cross-checked against existing infrastructure in the T codebase.
+
+---
+
+## Core Thesis
+
+**The unit of verification in T should be the pipeline node, not the individual function or expression-level type system.**
+
+Because T orchestrates polyglot computations across T, R, Python, Julia, Shell, and Quarto inside reproducible Nix derivations, T cannot — and should not try to — understand the full semantics of every embedded language. Instead, T should reason about:
+
+1. **Contract:** what a node expects on its inputs and promises on its outputs.
+2. **Evidence:** what was actually checked, by whom, and what the result was.
+3. **Provenance:** which code, inputs, contract, and Nix environment produced that evidence.
+
+A node claiming its output has no missing values is not the same as verifiable evidence that it was checked. Distinguishing contract, evidence, and provenance makes T a **contract-aware, reproducible polyglot pipeline engine**:
+
+- **Nix** provides reproducible, content-addressed environments and execution.
+- **Apache Arrow** provides the portable data interchange boundary.
+- **T** provides the DAG, orchestration, and static analysis.
+- **Contracts + Evidence** provide explicit, auditable guarantees about what moves across node boundaries.
+
+---
+
+## Codebase Cross-Check: Status After Stages 1–4
+
+| Capability | Existing implementation in T | Status |
+|---|---|---|
+| **Multi-phase verification** | `src/diagnostics.mli` defines `diagnostic_phase = Parse \| Wire \| Schema \| Env \| Build \| Exec`. `t check` runs Tier 1 (`src/pipeline/pipeline_validation.ml`), Tier 2 (`--schema`, `src/schema_check.ml`), and Tier 3 (`--env`, `src/env_check.ml`). | **Implemented** — `t check --schema` checks producer/consumer contract entailment (`contract_mismatch`), validates `in_contract` references, and feeds `out_contract` schemas into downstream T nodes. |
+| **Per-node artifact sidecars** | Nix node derivations write `$out/artifact`, `$out/class`, `$out/viz`, `$out/meta`, `$out/contract.json`, and `$out/evidence.json` (`src/pipeline/nix_emit_node.ml`). Offline readers share `src/artifact_meta.ml` with mtime caching. | **Implemented** — `r_save_meta`, `py_save_meta`, and `jl_save_meta` emit `columns`, `dtypes`, and `na_counts` (keeping `features` for compatibility). `schema_of_meta_json` reads both object maps (R) and arrays (Python/Julia). |
+| **Companion packages (R, Python, Julia)** | T already ships lightweight `tlang` companion packages in `r-package/`, `py-package/`, and `jl-package/`, wired into Nix builds (`r-env`, `PYTHONPATH`, `JULIA_LOAD_PATH`). | **Future (Stage 5)** — currently focused on `read_node()`, inspection, and diffing; runtime hooks for opaque non-tabular objects are not yet implemented. |
+| **Native Arrow checker inside every sandbox** | `src/arrow/arrow_io.mli` provides native OCaml Arrow IPC, Parquet, and CSV readers, `src/contract.ml` adds JSON table verification, and **`tBin` is in `buildInputs` of every node derivation**. | **Implemented** — `nix_emit_node.ml` invokes `t verify` in pre/post steps (with `--pre-evidence` merge to avoid double-checking inputs). |
+| **Provenance & audit bundles** | `src/package_manager/provenance.ml` (`t provenance`) emits deterministic RO-Crate 1.1 JSON-LD, CycloneDX 1.5 SBOM, and T-native JSON from `tproject.toml`, `flake.lock`, `_pipeline/build_log_*.json`, `foreign_meta`, and `intent { ... }` blocks. | **Implemented** — embeds `evidence.json` as `contract_evidence` (JSON), `contractEvidence` (RO-Crate), and `tlang:contract_evidence` (SBOM). |
+| **Data invariant vocabulary** | `src/packages/testcraft/` defines `expect_nrow`, `expect_ncol`, `expect_colnames`, `expect_has_colnames`, `expect_unique`, `expect_no_na`, `expect_between`, `expect_in`, `expect_type`. | **Partial** — declarative contracts cover column existence, type, `na_allowed`, `unique`, `min`/`max`, `in_set`, `row_count_preserved`, and `keys_subset_of`. |
+| **Schema-driven data generation** | `src/packages/propcraft/` builds structured DataFrame generators (`prop_gen_df`, `prop_gen_int_range`, etc.) from plain Dict specs. | **Future (Stage 6)** — not yet connected to node contracts. |
+
+---
+
+## Architectural Decisions & Refinements for T
+
+### 1. Do not create 3 separate `tcontract` / `TContract.jl` packages — use `tBin` first
+
+Creating separate contract-checking libraries in R, Python, and Julia (`tcontract`, `TContract.jl`) as the primary enforcement mechanism duplicates checking logic three times, introduces extra dependencies, and immediately creates a trust problem (*"how do you know the Python package actually checked correctly?"*).
+
+Because `src/pipeline/nix_emit_node.ml` **already puts `tBin` in `buildInputs` of every node derivation**:
+
+- For portable tabular interchange formats (**Arrow IPC/Feather, Parquet, CSV, JSON**), **T itself** runs inside the Nix `buildCommand` via `t verify`:
+  1. **Pre-step:** verify incoming `$DEP/artifact` files against the node's `in_contract` (if not already verified upstream).
+  2. **Execute:** run the R/Python/Julia/T/Shell node.
+  3. **Post-step:** verify `$out/artifact` (and any relational invariants against `$DEP/artifact`) against `out_contract` and write `$out/evidence.json`.
+- This gives **one** canonical OCaml verifier, **zero** extra R/Python/Julia dependencies in `tproject.toml`, and **T-owned verification** by default for almost all cross-language data boundaries.
+- Language-side checking hooks should live inside the **existing** `tlang` companion packages (`r-package/`, `py-package/`, `jl-package/`), and are only needed for **runtime-opaque artifacts** that `tBin` cannot inspect on disk (e.g., an R `lm`/`mgcv`/Seurat object saved via RDS, or a Python `sklearn`/`torch` pickle).
+
+### 2. Contracts should be first-class T values, not external `contract.yaml` files
+
+External `contract.yaml` files split the source of truth, require a YAML parser, and do not compose with T's pipeline algebra (`pipeline_of`, `mutate_node`, `set_pipeline_global_options`, `node_fork`, parameterized pipelines `\(x) pipeline { ... }`), `t check`, `t fix`, or `t-lsp`.
+
+Instead, contracts should be **first-class, declarative T values** (similar to `propcraft`'s Dict specs) attached directly to nodes:
+
+```t
+clean_contract = contract(
+  columns = [
+    age:    col("int",   na_allowed = false, min = 0),
+    income: col("float", na_allowed = false, min = 0.0),
+    income_group: col("string", na_allowed = false, in_set = ["low", "mid", "high"])
+  ],
+  invariants = [
+    row_count_preserved(from = raw)
+  ]
+)
+
+p = pipeline {
+  raw   = node(command = read_csv("data.csv"), serializer = ^ipc)
+  clean = rn(script = "clean.R", deps = [raw], serializer = ^ipc, deserializer = ^ipc, out_contract = clean_contract)
+  model = pyn(script = "fit.py", deps = [clean], serializer = ^json, deserializer = ^ipc, in_contract = [clean: clean_contract])
+}
+```
+
+When emitting Nix derivations, T serializes each contract to deterministic JSON (`$out/contract.json`) and emits `$out/evidence.json` alongside `$out/artifact` and `$out/meta`. Thus a contract is **composable T code at authoring time** and a **language-independent JSON artefact in the Nix store and provenance bundle**.
+
+> **Relationship to `intent { ... }`:** `intent` blocks remain the home for human/LLM prose (goals, domain assumptions, descriptions); `contract` captures the machine-checkable, enforceable subset of those assumptions.
+
+> **Terminology note ("Death to Null"):** Consistent with T's principles (`NA`, `na_rm`, `expect_no_na`), T contracts should use `na_allowed = false` (or `no_na = true`) rather than `nullable: false`, mapping to Arrow's `null_count == 0` internally.
+
+### 3. Align verification phases with T's actual Nix execution model
+
+In T (`stdenv.mkDerivation` in `src/pipeline/nix_emit_node.ml`), **building a node derivation *is* executing that node on real data** — build-time and execution-time for a node are the same Nix step. The three phases in T therefore map cleanly onto existing tooling:
+
+1. **Phase 1 — Static / pre-Nix (`t check --schema`)**
+   - Validate contract syntax and vocabulary.
+   - Check edge compatibility across the DAG: does producer `out_contract` entail consumer `in_contract`? (e.g., flag if `clean` allows NAs in `income` while `model` requires `na_allowed = false`, before Nix does any work).
+   - Feed `out_contract` column names and types into `src/schema_check.ml` so downstream T nodes get static column checking without waiting for `--hydrate-foreign`.
+2. **Phase 2 — Environment / Nix-eval (`t check --env`)**
+   - Existing dependency, lockfile, and `nix eval` checks (`src/env_check.ml`).
+   - Verify any required serializer/verifier dependencies are declared in `tproject.toml` (pure Nix path only — never host-side installs).
+3. **Phase 3 — Derivation build / execution (`build_pipeline`)**
+   - Inside the hermetic Nix sandbox: verify inputs -> run node -> verify outputs -> write `$out/contract.json` and `$out/evidence.json`.
+   - **Content-addressed provenance for free:** because the serialized contract is part of the Nix derivation inputs, modifying a contract automatically changes the `.drv` hash and invalidates stale cached builds. The Nix store path (`/nix/store/<hash>-<node>`) cryptographically links source code, inputs, environment, contract, and evidence — stale evidence from a different version cannot be silently reused.
+
+### 4. Separate enforcement policy from verification authority (trust hierarchy)
+
+A single enum mixing `required`, `checked`, `proven`, and `assumed` conflates two orthogonal concepts (a contract can be *both* required and runtime-checked, or required and formally proven). Splitting them keeps policy and trust explicit:
+
+#### Axis 1 — Enforcement policy (user-declared on a contract or rule)
+
+| Policy | Behaviour on failure |
+|---|---|
+| `strict` | Fails the check and blocks downstream nodes from running. |
+| `soft` | Integrates with T's first-class soft-fail model: produces a structured `VError` JSON artifact (`code = "AssertionError"`, `context.kind = "ContractError"`, `context.policy = "soft"`) + `$out/evidence.json` so `collect_errors(p)` and `?\|>` can inspect or recover. |
+| `warn` | Emits a `node_warning` (visible via `explain(p.node)` and `expect_warning()`) and allows downstream execution. |
+| `assume` | Declared for static compatibility and documentation, not checked at runtime; explicitly marked unverified in evidence and provenance. |
+
+#### Axis 2 — Verification authority (machine-recorded in `$out/evidence.json`)
+
+| Authority | Meaning |
+|---|---|
+| `static` | Planned / conceptual: checks discharged statically by `t check` (not emitted inside `$out/evidence.json` today). |
+| `t_verified` | Independently verified on the serialized tabular artifact (Arrow IPC/Feather, Parquet, CSV, JSON) by `tBin` (`t verify`) inside the Nix sandbox. |
+| `runtime_verified` | Verified inside R, Python, or Julia by the `tlang` companion package (records runtime + package versions as trust dependencies). |
+| `assumed` | Accepted without runtime verification; never presented as verified. |
+| `proven` | Reserved for future formal/symbolic proofs over a pure subset of T `colcraft` transformations. |
+
+### 5. Relational (input-to-output) invariants
+
+Invariants like `row_count_preserved` are **binary relations** between an upstream input and the node's output, not unary properties of the output alone.
+
+- In multi-dependency nodes, relational invariants must name the upstream node explicitly (e.g. `row_count_preserved(from = raw)`, `keys_subset_of(from = raw, col = "id")`).
+- Inside the Nix derivation, upstream `$DEP/artifact` and `$DEP/meta` are already mounted read-only, so `tBin` can check relational invariants directly in the post-step without duplicating input data.
+
+---
+
+## Synergies Unique to T
+
+1. **Closing `t check --schema` blind spots:** `out_contract` gives `src/schema_check.ml` (and `t-lsp`) exact schemas across foreign nodes and custom verbs *before* any build occurs, upgrading `--hydrate-foreign` from a post-build workaround to a first-class static guarantee.
+2. **Contract-driven fuzzing with `propcraft`:** Because `propcraft` already constructs Arrow DataFrames from declarative Dict specs (`prop_gen_df`), a node's `in_contract` can synthesize valid and boundary-case DataFrames to test nodes before real data arrives.
+3. **Audit-grade `t provenance` bundles:** Reading `$out/evidence.json` alongside `$out/meta` in `src/package_manager/provenance.ml` automatically enriches RO-Crate 1.1 and CycloneDX 1.5 exports with per-node verification results and trust declarations (`t_verified` vs `runtime_verified` vs `assumed`).
+
+---
+
+## Suggested Implementation Roadmap
+
+| Stage | Scope | Value delivered |
+|---|---|---|
+| **1. Contract model & JSON wire format** | Declarative T `contract(...)` values (columns, normalized types shared with `semantic_type.ml` / `schema_check.ml`, `na_allowed`, bounds, sets, uniqueness, row counts, relational invariants, enforcement policy) + canonical JSON serialization. | Shared language-independent contract representation. |
+| **2. Pre-build static compatibility (`t check --schema`)** | Check producer `out_contract` -> consumer `in_contract` entailment (`Contract_mismatch` diagnostic class in `diagnostics.mli`) and feed `out_contract` into downstream T column checks. | Catches schema/NA/type mismatches across R, Python, Julia, and T before any Nix build. |
+| **3. T-owned artifact verifier in Nix derivations** | Invoke `tBin` inside `nix_emit_node.ml` to check Arrow IPC, Parquet, CSV, and JSON artifacts against contracts and emit `$out/contract.json` + `$out/evidence.json`. | Covers R, Python, Julia, T, and Shell tabular nodes in one OCaml implementation with highest trust. |
+| **4. Introspection & provenance integration** | Surface evidence in `explain(p.node)`, `pipeline_overview()`, `t-lsp` hover, and `t provenance` (RO-Crate / SBOM); unify `r_save_meta`/`py_save_meta`/`jl_save_meta` DataFrame metadata (`columns`, `dtypes`, `na_counts`). | End-to-end observability and auditable provenance. |
+| **5. Runtime hooks in existing `tlang` packages** | Add opt-in checking helpers to `r-package/`, `py-package/`, and `jl-package/` for opaque runtime objects (models, matrices, non-Arrow artifacts), emitting `runtime_verified` evidence. | Extends contracts beyond tabular/Arrow boundaries. |
+| **6. Advanced verification (future)** | `propcraft` test-data synthesis from `in_contract`; static/symbolic proofs for pure `colcraft` subsets (e.g., `mutate`/`arrange` proving `row_count_preserved`, `drop_na($x)` proving `na_allowed = false`). | Upgrades selected guarantees from `t_verified` to `static` / `proven`. |
+
+---
+
+## Resolved Design Decisions
+
+1. **Hard-fail vs. soft-fail default for `strict` contracts:** `strict` (the default) exits the Nix derivation with code `1` so Nix never caches a bad artifact. Opt into `policy = "soft"` when you want a `VError` artifact for `collect_errors(p)` or `?|>`.
+2. **Attachment ergonomics:** Contracts attach via `in_contract` and `out_contract` named arguments on `node`, `rn`, `pyn`, `jln`, `qn`, and `shn`, using first-class `contract(...)` and `col(...)` values.
+3. **v1 scope:** Purely declarative vocabulary (`columns`, `na_allowed`, `unique`, numeric `min`/`max`, `in_set`, `row_count_preserved`, `keys_subset_of`) so static entailment in `t check --schema` stays decidable.

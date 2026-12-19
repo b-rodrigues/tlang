@@ -198,6 +198,9 @@ See the **[Agent Pairing Tutorial](docs/agent-pairing-tutorial.md)** for the ful
 
 ## Key Features
 
+- **Node-level contracts & verification.** Attach declarative `contract(...)` values to nodes (`out_contract` / `in_contract`) for static schema/NA/type entailment in `t check --schema`, T-owned artifact verification inside Nix derivations, and auditable `contract.json` / `evidence.json` sidecars included in provenance bundles.
+
+
 ### Functional Safety & Errors
 T is built on a "no-surprises" philosophy. **Errors are first-class values**, not exceptions. Functions return explicit `Error` types when something goes wrong (e.g., missing files, type mismatches), allowing you to handle them as data. If `a = 1 / 0`, then `a` is an `Error` value, not an exception. Overwriting `a` with `a = 2` will not work as T is immutable. Use `:=` to reassign a variable, or `rm(a)` to remove it from the environment entirely.
 
@@ -314,6 +317,7 @@ See [Development Guide](docs/development.md) for details.
 - **[API Reference](docs/api-reference.md)** — Complete function reference
 - **[Data Manipulation](docs/data_manipulation_examples.md)** — Practical examples with data verbs
 - **[Pipeline Tutorial](docs/pipeline_tutorial.md)** — Step-by-step guide to pipelines
+- **[Node-Level Contracts](docs/node-contracts.md)** — Declarative data contracts, static checks, build-time verification, and evidence
 - **[Agent Pairing Tutorial](docs/agent-pairing-tutorial.md)** — Interactive development with an AI agent
 - **[Architecture](docs/architecture.md)** — Language design and implementation
 - **[Contributing](docs/contributing.md)** — How to contribute to T

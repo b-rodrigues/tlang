@@ -85,6 +85,8 @@ let register ~eval_call env =
                       p_patterns     = List.filter (fun (n, _) -> keep_set n) p.p_patterns;
                       p_iterations   = List.filter (fun (n, _) -> keep_set n) p.p_iterations;
                       p_flakes       = List.filter (fun (n, _) -> keep_set n) p.p_flakes;
+                      p_in_contracts = List.filter (fun (n, _) -> keep_set n) p.p_in_contracts;
+                      p_out_contracts = List.filter (fun (n, _) -> keep_set n) p.p_out_contracts;
                       p_provenance   = List.filter (fun (n, _) -> keep_set n) p.p_provenance;
                       p_has_patterns = (List.filter (fun (n, _) -> keep_set n) p.p_patterns <> []);
                     })

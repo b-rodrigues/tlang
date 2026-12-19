@@ -1,0 +1,233 @@
+open Ast
+
+(*
+--# Declarative column contract
+--#
+--# Builds a column contract used inside `contract(columns = [...])`.
+--#
+--# @name col
+--# @param type :: String Normalized column type: "int", "double", "string", "bool", "date", or "datetime".
+--# @param na_allowed :: Bool = true Whether NA values are allowed in this column.
+--# @param min :: Float = NA Optional inclusive lower bound (numeric columns).
+--# @param max :: Float = NA Optional inclusive upper bound (numeric columns).
+--# @param in_set :: List = NA Optional allowed value set.
+--# @param unique :: Bool = false Whether values must be unique.
+--# @return :: ColSpec The column contract spec.
+--# @example
+--#   col("int", na_allowed = false, min = 0)
+--# @family pipeline
+--# @seealso contract
+--# @export
+*)
+
+let scalar_to_string = function
+  | VString s -> Some s
+  | VSymbol s -> Some s
+  | VInt i -> Some (string_of_int i)
+  | VFloat f -> Some (Printf.sprintf "%.15g" f)
+  | VBool b -> Some (string_of_bool b)
+  | _ -> None
+
+let numeric_value = function
+  | VInt i -> Some (float_of_int i)
+  | VFloat f -> Some f
+  | _ -> None
+
+let allowed_named = ["type"; "na_allowed"; "min"; "max"; "in_set"; "unique"]
+
+let find_named name named =
+  List.find_map (fun (k, v) -> if k = Some name then Some v else None) named
+
+let positionals named = List.filter_map (fun (k, v) -> if k = None then Some v else None) named
+
+let make_col_contract_result named_args =
+  let unknown =
+    List.find_map (fun (k, _) ->
+      match k with
+      | Some n when not (List.mem n allowed_named) -> Some n
+      | _ -> None) named_args
+  in
+  match unknown with
+  | Some name ->
+      Error (Error.type_error
+        (Printf.sprintf "Function `col` received unknown named argument `%s`. Supported arguments: %s."
+           name (String.concat ", " allowed_named)))
+  | None ->
+      let type_value =
+        match find_named "type" named_args with
+        | Some v -> Some v
+        | None -> (match positionals named_args with v :: _ -> Some v | [] -> None)
+      in
+      match type_value with
+      | None -> Error (Error.arity_error_named "col" 1 0)
+      | Some v ->
+          let raw_type =
+            match v with
+            | VString s -> Some s
+            | VSymbol s -> Some s
+            | _ -> None
+          in
+          (match raw_type with
+           | None ->
+               Error (Error.type_error
+                 (Printf.sprintf "Function `col` expects `type` to be a String or Symbol, got %s."
+                    (Ast.Utils.type_name v)))
+           | Some raw ->
+               (match Contract.normalize_type raw with
+                | Error msg -> Error (Error.value_error msg)
+                | Ok cc_type ->
+                    let na_allowed =
+                      match find_named "na_allowed" named_args with
+                      | None -> Ok true
+                      | Some (VBool b) -> Ok b
+                      | Some other ->
+                          Error (Error.type_error
+                            (Printf.sprintf "Function `col` expects `na_allowed` to be a Bool, got %s."
+                               (Ast.Utils.type_name other)))
+                    in
+                    let opt_bound key =
+                      match find_named key named_args with
+                      | None | Some (VNA _) -> Ok None
+                      | Some v ->
+                          (match numeric_value v with
+                           | Some f when Float.is_finite f -> Ok (Some f)
+                           | Some _ ->
+                               Error (Error.value_error
+                                 (Printf.sprintf "Function `col` expects `%s` to be a finite number." key))
+                           | None ->
+                               Error (Error.type_error
+                                 (Printf.sprintf "Function `col` expects `%s` to be numeric, got %s."
+                                    key (Ast.Utils.type_name v))))
+                    in
+                    let opt_set =
+                      match find_named "in_set" named_args with
+                      | None | Some (VNA _) -> Ok None
+                      | Some (VList items) ->
+                          let vals = List.filter_map (fun (_, v) -> scalar_to_string v) items in
+                          if List.length vals = List.length items then Ok (Some vals)
+                          else Error (Error.type_error "Function `col` expects `in_set` items to be scalar values.")
+                      | Some (VVector arr) ->
+                          let items = Array.to_list arr in
+                          let vals = List.filter_map scalar_to_string items in
+                          if List.length vals = List.length items then Ok (Some vals)
+                          else Error (Error.type_error "Function `col` expects `in_set` items to be scalar values.")
+                      | Some other ->
+                          Error (Error.type_error
+                            (Printf.sprintf "Function `col` expects `in_set` to be a List, got %s."
+                               (Ast.Utils.type_name other)))
+                    in
+                    let unique =
+                      match find_named "unique" named_args with
+                      | None -> Ok false
+                      | Some (VBool b) -> Ok b
+                      | Some other ->
+                          Error (Error.type_error
+                            (Printf.sprintf "Function `col` expects `unique` to be a Bool, got %s."
+                               (Ast.Utils.type_name other)))
+                    in
+                    (match na_allowed, opt_bound "min", opt_bound "max", opt_set, unique with
+                     | Error e, _, _, _, _ | _, Error e, _, _, _
+                     | _, _, Error e, _, _ | _, _, _, Error e, _
+                     | _, _, _, _, Error e -> Error e
+                     | Ok na_allowed, Ok cc_min, Ok cc_max, Ok cc_in_set, Ok cc_unique ->
+                         let is_numeric = (cc_type = "int" || cc_type = "double") in
+                         if (Option.is_some cc_min || Option.is_some cc_max) && not is_numeric then
+                           Error (Error.value_error
+                             (Printf.sprintf "Function `col` only supports `min`/`max` bounds on numeric types (int, double), got `%s`." cc_type))
+                         else
+                         (match cc_min, cc_max with
+                          | Some lo, Some hi when lo > hi ->
+                              Error (Error.value_error
+                                (Printf.sprintf "Function `col` requires min <= max, got min = %g and max = %g." lo hi))
+                          | _ ->
+                              if is_numeric then
+                                (match cc_in_set with
+                                 | Some vals ->
+                                     let bad = List.find_opt (fun s ->
+                                       try ignore (float_of_string s); false
+                                       with Failure _ -> true) vals in
+                                     (match bad with
+                                      | Some s ->
+                                          Error (Error.value_error
+                                            (Printf.sprintf "Function `col`: in_set value `%s` is not numeric for type `%s`." s cc_type))
+                                      | None ->
+                                          Ok (VColSpec { cc_name = ""; cc_type; cc_na_allowed = na_allowed;
+                                                         cc_min; cc_max; cc_in_set; cc_unique }))
+                                 | None ->
+                                     Ok (VColSpec { cc_name = ""; cc_type; cc_na_allowed = na_allowed;
+                                                    cc_min; cc_max; cc_in_set; cc_unique }))
+                              else
+                                Ok (VColSpec { cc_name = ""; cc_type; cc_na_allowed = na_allowed;
+                                               cc_min; cc_max; cc_in_set; cc_unique })))))
+
+let make_col_contract named_args =
+  match make_col_contract_result named_args with
+  | Ok v -> v
+  | Error e -> e
+
+(*
+--# Serialize a node contract to canonical JSON
+--#
+--# @name contract_to_json
+--# @param contract :: Contract The contract value.
+--# @return :: String Canonical deterministic JSON representation.
+--# @example
+--#   contract_to_json(contract(policy = "warn"))
+--# @family pipeline
+--# @seealso contract, contract_check
+--# @export
+*)
+let contract_to_json_fn args _env =
+  match args with
+  | [VContract c] -> VString (Contract.to_string c)
+  | [other] ->
+      Error.type_error
+        (Printf.sprintf "Function `contract_to_json` expects a Contract, got %s."
+           (Ast.Utils.type_name other))
+  | _ -> Error.arity_error_named "contract_to_json" 1 (List.length args)
+
+(*
+--# Verify a DataFrame against a node contract
+--#
+--# Runs the same T-owned verification engine used inside Nix derivations.
+--#
+--# @name contract_check
+--# @param df :: DataFrame The data to verify.
+--# @param contract :: Contract The contract to check.
+--# @return :: Dict Result with `status` and `checks` entries.
+--# @example
+--#   contract_check(df, contract(columns = [x: col("int", na_allowed = false)]))
+--# @family pipeline
+--# @seealso contract, contract_to_json
+--# @export
+*)
+let contract_check_fn args _env =
+  match args with
+  | [VDataFrame df; VContract c] ->
+      let v = Contract.verify_table ~authority:"t_verified" c df.arrow_table in
+      let checks_val =
+        VList (List.map (fun e -> (None, Serialization.yojson_to_value (Contract.check_entry_json e))) v.ver_checks)
+      in
+      VDict [
+        ("status", VString v.ver_status);
+        ("authority", VString v.ver_authority);
+        ("checks", checks_val);
+      ]
+  | [VDataFrame _; other] ->
+      Error.type_error
+        (Printf.sprintf "Function `contract_check` expects a Contract as second argument, got %s."
+           (Ast.Utils.type_name other))
+  | [other; _] ->
+      Error.type_error
+        (Printf.sprintf "Function `contract_check` expects a DataFrame as first argument, got %s."
+           (Ast.Utils.type_name other))
+  | _ -> Error.arity_error_named "contract_check" 2 (List.length args)
+
+let register env =
+  let env =
+    Env.add "contract_to_json" (make_builtin ~name:"contract_to_json" 1 contract_to_json_fn) env
+  in
+  let env =
+    Env.add "contract_check" (make_builtin ~name:"contract_check" 2 contract_check_fn) env
+  in
+  env

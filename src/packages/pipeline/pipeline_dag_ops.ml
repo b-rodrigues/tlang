@@ -62,6 +62,8 @@ let filter_pipeline (names : string list) (p : pipeline_result) : pipeline_resul
     p_patterns     = List.filter (fun (n, _) -> keep n) p.p_patterns;
     p_iterations   = List.filter (fun (n, _) -> keep n) p.p_iterations;
     p_flakes       = List.filter (fun (n, _) -> keep n) p.p_flakes;
+    p_in_contracts = List.filter (fun (n, _) -> keep n) p.p_in_contracts;
+    p_out_contracts = List.filter (fun (n, _) -> keep n) p.p_out_contracts;
     p_provenance   = List.filter (fun (n, _) -> keep n) p.p_provenance;
     p_has_patterns = (List.filter (fun (n, _) -> keep n) p.p_patterns <> []);
   }
@@ -118,6 +120,8 @@ let register env =
               p_includes     = replace_at p.p_includes un.un_includes;
               p_noops        = replace_at p.p_noops un.un_noop;
               p_scripts      = replace_at p.p_scripts un.un_script;
+              p_in_contracts = replace_at p.p_in_contracts un.un_in_contracts;
+              p_out_contracts = replace_at p.p_out_contracts un.un_out_contract;
               p_provenance   = new_provenance;
               (* p_nodes and p_deps are deliberately preserved *)
             }
@@ -200,19 +204,40 @@ let register env =
             match replace_result with
             | Error e -> VError e
             | Ok replace_map ->
+                let replace_dep d =
+                  match List.assoc_opt d replace_map with
+                  | Some new_d -> new_d
+                  | None       -> d
+                in
                 let new_deps = match List.assoc_opt name p.p_deps with
                   | None -> []
-                  | Some deps ->
-                      List.map (fun d ->
-                        match List.assoc_opt d replace_map with
-                        | Some new_d -> new_d
-                        | None       -> d
-                      ) deps
+                  | Some deps -> List.map replace_dep deps
                 in
                 let new_p_deps = List.map (fun (k, v) ->
                   if k = name then (k, new_deps) else (k, v)
                 ) p.p_deps in
-                VPipeline { p with p_deps = new_p_deps }
+                let rewire_contract c =
+                  { c with
+                    c_invariants = List.map (function
+                      | InvRowCountPreserved { from_node } ->
+                          InvRowCountPreserved { from_node = Option.map replace_dep from_node }
+                      | InvKeysSubsetOf { from_node; col } ->
+                          InvKeysSubsetOf { from_node = Option.map replace_dep from_node; col }) c.c_invariants }
+                in
+                let new_in_contracts = List.map (fun (k, cs) ->
+                  if k = name then
+                    (k, List.map (fun (dep_opt, c) -> (Option.map replace_dep dep_opt, rewire_contract c)) cs)
+                  else (k, cs)
+                ) p.p_in_contracts in
+                let new_out_contracts = List.map (fun (k, c_opt) ->
+                  if k = name then (k, Option.map rewire_contract c_opt) else (k, c_opt)
+                ) p.p_out_contracts in
+                VPipeline {
+                  p with
+                  p_deps = new_p_deps;
+                  p_in_contracts = new_in_contracts;
+                  p_out_contracts = new_out_contracts;
+                }
           end
       | [_; _] ->
           Error.type_error "Function `rewire` expects a Pipeline and a node name String."

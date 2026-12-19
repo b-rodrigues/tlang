@@ -1,0 +1,592 @@
+<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml">
+<head>
+  <meta charset="utf-8" />
+  <meta name="generator" content="pandoc 3.11" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=yes" />
+  <title>T Programming Language - node-contracts-design</title>
+  <style>
+    /* Default styles provided by pandoc.
+    ** See https://pandoc.org/MANUAL.html#variables-for-html for config info.
+    */
+    span.smallcaps{font-variant: small-caps;}
+    div.columns{display: flex; gap: 1.5em;}
+    div.column{flex: auto;}
+    @media screen {
+    div.columns{gap: min(4vw, 1.5em);}
+    div.column{overflow-x: auto;}
+    }
+    div.hanging-indent{margin-left: 1.5em; text-indent: -1.5em;}
+    /* The extra [class] is a hack that increases specificity enough to
+       override a similar rule in reveal.js */
+    ul.task-list[class]{list-style: none;}
+    ul.task-list li input[type="checkbox"] {
+      font-size: inherit;
+      width: 0.8em;
+      margin: 0 0.8em 0.2em -1.6em;
+      vertical-align: middle;
+    }
+  </style>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+<nav>
+    <a href="index.html">Home</a>
+    <a href="getting-started.html">Get Started</a>
+    <a href="language_overview.html">Overview</a>
+    <a href="api-reference.html">API Docs</a>
+    <a href="https://github.com/b-rodrigues/tlang">GitHub</a>
+</nav>
+<div class="container">
+<h1 id="node-level-contracts-verification-design-brainstorm">Node-Level
+Contracts &amp; Verification (Design Brainstorm)</h1>
+<blockquote>
+<p><strong>Status:</strong> Implemented (Stages 1–4): contract model
+&amp; canonical JSON, static <code>t check --schema</code> entailment
+with <code>contract_mismatch</code>, T-owned <code>t verify</code>
+inside Nix derivations with
+<code>contract.json</code>/<code>evidence.json</code>, metadata sidecar
+unification
+(<code>columns</code>/<code>dtypes</code>/<code>na_counts</code>), and
+provenance/explain evidence integration. Stages 5–6 remain future work.
+See the <a href="node-contracts.html">user guide</a>. This document
+captures an architectural brainstorm for adding node-level contracts,
+verification evidence, and trust-aware provenance to T pipelines,
+cross-checked against existing infrastructure in the T codebase.</p>
+</blockquote>
+<hr />
+<h2 id="core-thesis">Core Thesis</h2>
+<p><strong>The unit of verification in T should be the pipeline node,
+not the individual function or expression-level type
+system.</strong></p>
+<p>Because T orchestrates polyglot computations across T, R, Python,
+Julia, Shell, and Quarto inside reproducible Nix derivations, T cannot —
+and should not try to — understand the full semantics of every embedded
+language. Instead, T should reason about:</p>
+<ol type="1">
+<li><strong>Contract:</strong> what a node expects on its inputs and
+promises on its outputs.</li>
+<li><strong>Evidence:</strong> what was actually checked, by whom, and
+what the result was.</li>
+<li><strong>Provenance:</strong> which code, inputs, contract, and Nix
+environment produced that evidence.</li>
+</ol>
+<p>A node claiming its output has no missing values is not the same as
+verifiable evidence that it was checked. Distinguishing contract,
+evidence, and provenance makes T a <strong>contract-aware, reproducible
+polyglot pipeline engine</strong>:</p>
+<ul>
+<li><strong>Nix</strong> provides reproducible, content-addressed
+environments and execution.</li>
+<li><strong>Apache Arrow</strong> provides the portable data interchange
+boundary.</li>
+<li><strong>T</strong> provides the DAG, orchestration, and static
+analysis.</li>
+<li><strong>Contracts + Evidence</strong> provide explicit, auditable
+guarantees about what moves across node boundaries.</li>
+</ul>
+<hr />
+<h2 id="codebase-cross-check-status-after-stages-14">Codebase
+Cross-Check: Status After Stages 1–4</h2>
+<table>
+<colgroup>
+<col style="width: 33%" />
+<col style="width: 33%" />
+<col style="width: 33%" />
+</colgroup>
+<thead>
+<tr>
+<th>Capability</th>
+<th>Existing implementation in T</th>
+<th>Status</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Multi-phase verification</strong></td>
+<td><code>src/diagnostics.mli</code> defines
+<code>diagnostic_phase = Parse \| Wire \| Schema \| Env \| Build \| Exec</code>.
+<code>t check</code> runs Tier 1
+(<code>src/pipeline/pipeline_validation.ml</code>), Tier 2
+(<code>--schema</code>, <code>src/schema_check.ml</code>), and Tier 3
+(<code>--env</code>, <code>src/env_check.ml</code>).</td>
+<td><strong>Implemented</strong> — <code>t check --schema</code> checks
+producer/consumer contract entailment (<code>contract_mismatch</code>),
+validates <code>in_contract</code> references, and feeds
+<code>out_contract</code> schemas into downstream T nodes.</td>
+</tr>
+<tr>
+<td><strong>Per-node artifact sidecars</strong></td>
+<td>Nix node derivations write <code>$out/artifact</code>,
+<code>$out/class</code>, <code>$out/viz</code>, <code>$out/meta</code>,
+<code>$out/contract.json</code>, and <code>$out/evidence.json</code>
+(<code>src/pipeline/nix_emit_node.ml</code>). Offline readers share
+<code>src/artifact_meta.ml</code> with mtime caching.</td>
+<td><strong>Implemented</strong> — <code>r_save_meta</code>,
+<code>py_save_meta</code>, and <code>jl_save_meta</code> emit
+<code>columns</code>, <code>dtypes</code>, and <code>na_counts</code>
+(keeping <code>features</code> for compatibility).
+<code>schema_of_meta_json</code> reads both object maps (R) and arrays
+(Python/Julia).</td>
+</tr>
+<tr>
+<td><strong>Companion packages (R, Python, Julia)</strong></td>
+<td>T already ships lightweight <code>tlang</code> companion packages in
+<code>r-package/</code>, <code>py-package/</code>, and
+<code>jl-package/</code>, wired into Nix builds (<code>r-env</code>,
+<code>PYTHONPATH</code>, <code>JULIA_LOAD_PATH</code>).</td>
+<td><strong>Future (Stage 5)</strong> — currently focused on
+<code>read_node()</code>, inspection, and diffing; runtime hooks for
+opaque non-tabular objects are not yet implemented.</td>
+</tr>
+<tr>
+<td><strong>Native Arrow checker inside every sandbox</strong></td>
+<td><code>src/arrow/arrow_io.mli</code> provides native OCaml Arrow IPC,
+Parquet, and CSV readers, <code>src/contract.ml</code> adds JSON table
+verification, and <strong><code>tBin</code> is in
+<code>buildInputs</code> of every node derivation</strong>.</td>
+<td><strong>Implemented</strong> — <code>nix_emit_node.ml</code> invokes
+<code>t verify</code> in pre/post steps (with
+<code>--pre-evidence</code> merge to avoid double-checking inputs).</td>
+</tr>
+<tr>
+<td><strong>Provenance &amp; audit bundles</strong></td>
+<td><code>src/package_manager/provenance.ml</code>
+(<code>t provenance</code>) emits deterministic RO-Crate 1.1 JSON-LD,
+CycloneDX 1.5 SBOM, and T-native JSON from <code>tproject.toml</code>,
+<code>flake.lock</code>, <code>_pipeline/build_log_*.json</code>,
+<code>foreign_meta</code>, and <code>intent { ... }</code> blocks.</td>
+<td><strong>Implemented</strong> — embeds <code>evidence.json</code> as
+<code>contract_evidence</code> (JSON), <code>contractEvidence</code>
+(RO-Crate), and <code>tlang:contract_evidence</code> (SBOM).</td>
+</tr>
+<tr>
+<td><strong>Data invariant vocabulary</strong></td>
+<td><code>src/packages/testcraft/</code> defines
+<code>expect_nrow</code>, <code>expect_ncol</code>,
+<code>expect_colnames</code>, <code>expect_has_colnames</code>,
+<code>expect_unique</code>, <code>expect_no_na</code>,
+<code>expect_between</code>, <code>expect_in</code>,
+<code>expect_type</code>.</td>
+<td><strong>Partial</strong> — declarative contracts cover column
+existence, type, <code>na_allowed</code>, <code>unique</code>,
+<code>min</code>/<code>max</code>, <code>in_set</code>,
+<code>row_count_preserved</code>, and <code>keys_subset_of</code>.</td>
+</tr>
+<tr>
+<td><strong>Schema-driven data generation</strong></td>
+<td><code>src/packages/propcraft/</code> builds structured DataFrame
+generators (<code>prop_gen_df</code>, <code>prop_gen_int_range</code>,
+etc.) from plain Dict specs.</td>
+<td><strong>Future (Stage 6)</strong> — not yet connected to node
+contracts.</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2 id="architectural-decisions-refinements-for-t">Architectural
+Decisions &amp; Refinements for T</h2>
+<h3
+id="do-not-create-3-separate-tcontract-tcontract.jl-packages-use-tbin-first">1.
+Do not create 3 separate <code>tcontract</code> /
+<code>TContract.jl</code> packages — use <code>tBin</code> first</h3>
+<p>Creating separate contract-checking libraries in R, Python, and Julia
+(<code>tcontract</code>, <code>TContract.jl</code>) as the primary
+enforcement mechanism duplicates checking logic three times, introduces
+extra dependencies, and immediately creates a trust problem (<em>“how do
+you know the Python package actually checked correctly?”</em>).</p>
+<p>Because <code>src/pipeline/nix_emit_node.ml</code> <strong>already
+puts <code>tBin</code> in <code>buildInputs</code> of every node
+derivation</strong>:</p>
+<ul>
+<li>For portable tabular interchange formats (<strong>Arrow IPC/Feather,
+Parquet, CSV, JSON</strong>), <strong>T itself</strong> runs inside the
+Nix <code>buildCommand</code> via <code>t verify</code>:
+<ol type="1">
+<li><strong>Pre-step:</strong> verify incoming
+<code>$DEP/artifact</code> files against the node’s
+<code>in_contract</code> (if not already verified upstream).</li>
+<li><strong>Execute:</strong> run the R/Python/Julia/T/Shell node.</li>
+<li><strong>Post-step:</strong> verify <code>$out/artifact</code> (and
+any relational invariants against <code>$DEP/artifact</code>) against
+<code>out_contract</code> and write
+<code>$out/evidence.json</code>.</li>
+</ol></li>
+<li>This gives <strong>one</strong> canonical OCaml verifier,
+<strong>zero</strong> extra R/Python/Julia dependencies in
+<code>tproject.toml</code>, and <strong>T-owned verification</strong> by
+default for almost all cross-language data boundaries.</li>
+<li>Language-side checking hooks should live inside the
+<strong>existing</strong> <code>tlang</code> companion packages
+(<code>r-package/</code>, <code>py-package/</code>,
+<code>jl-package/</code>), and are only needed for
+<strong>runtime-opaque artifacts</strong> that <code>tBin</code> cannot
+inspect on disk (e.g., an R <code>lm</code>/<code>mgcv</code>/Seurat
+object saved via RDS, or a Python
+<code>sklearn</code>/<code>torch</code> pickle).</li>
+</ul>
+<h3
+id="contracts-should-be-first-class-t-values-not-external-contract.yaml-files">2.
+Contracts should be first-class T values, not external
+<code>contract.yaml</code> files</h3>
+<p>External <code>contract.yaml</code> files split the source of truth,
+require a YAML parser, and do not compose with T’s pipeline algebra
+(<code>pipeline_of</code>, <code>mutate_node</code>,
+<code>set_pipeline_global_options</code>, <code>node_fork</code>,
+parameterized pipelines <code>\(x) pipeline { ... }</code>),
+<code>t check</code>, <code>t fix</code>, or <code>t-lsp</code>.</p>
+<p>Instead, contracts should be <strong>first-class, declarative T
+values</strong> (similar to <code>propcraft</code>’s Dict specs)
+attached directly to nodes:</p>
+<pre class="t"><code>clean_contract = contract(
+  columns = [
+    age:    col(&quot;int&quot;,   na_allowed = false, min = 0),
+    income: col(&quot;float&quot;, na_allowed = false, min = 0.0),
+    income_group: col(&quot;string&quot;, na_allowed = false, in_set = [&quot;low&quot;, &quot;mid&quot;, &quot;high&quot;])
+  ],
+  invariants = [
+    row_count_preserved(from = raw)
+  ]
+)
+
+p = pipeline {
+  raw   = node(command = read_csv(&quot;data.csv&quot;), serializer = ^ipc)
+  clean = rn(script = &quot;clean.R&quot;, deps = [raw], serializer = ^ipc, deserializer = ^ipc, out_contract = clean_contract)
+  model = pyn(script = &quot;fit.py&quot;, deps = [clean], serializer = ^json, deserializer = ^ipc, in_contract = [clean: clean_contract])
+}</code></pre>
+<p>When emitting Nix derivations, T serializes each contract to
+deterministic JSON (<code>$out/contract.json</code>) and emits
+<code>$out/evidence.json</code> alongside <code>$out/artifact</code> and
+<code>$out/meta</code>. Thus a contract is <strong>composable T code at
+authoring time</strong> and a <strong>language-independent JSON artefact
+in the Nix store and provenance bundle</strong>.</p>
+<blockquote>
+<p><strong>Relationship to <code>intent { ... }</code>:</strong>
+<code>intent</code> blocks remain the home for human/LLM prose (goals,
+domain assumptions, descriptions); <code>contract</code> captures the
+machine-checkable, enforceable subset of those assumptions.</p>
+</blockquote>
+<blockquote>
+<p><strong>Terminology note (“Death to Null”):</strong> Consistent with
+T’s principles (<code>NA</code>, <code>na_rm</code>,
+<code>expect_no_na</code>), T contracts should use
+<code>na_allowed = false</code> (or <code>no_na = true</code>) rather
+than <code>nullable: false</code>, mapping to Arrow’s
+<code>null_count == 0</code> internally.</p>
+</blockquote>
+<h3 id="align-verification-phases-with-ts-actual-nix-execution-model">3.
+Align verification phases with T’s actual Nix execution model</h3>
+<p>In T (<code>stdenv.mkDerivation</code> in
+<code>src/pipeline/nix_emit_node.ml</code>), <strong>building a node
+derivation <em>is</em> executing that node on real data</strong> —
+build-time and execution-time for a node are the same Nix step. The
+three phases in T therefore map cleanly onto existing tooling:</p>
+<ol type="1">
+<li><strong>Phase 1 — Static / pre-Nix
+(<code>t check --schema</code>)</strong>
+<ul>
+<li>Validate contract syntax and vocabulary.</li>
+<li>Check edge compatibility across the DAG: does producer
+<code>out_contract</code> entail consumer <code>in_contract</code>?
+(e.g., flag if <code>clean</code> allows NAs in <code>income</code>
+while <code>model</code> requires <code>na_allowed = false</code>,
+before Nix does any work).</li>
+<li>Feed <code>out_contract</code> column names and types into
+<code>src/schema_check.ml</code> so downstream T nodes get static column
+checking without waiting for <code>--hydrate-foreign</code>.</li>
+</ul></li>
+<li><strong>Phase 2 — Environment / Nix-eval
+(<code>t check --env</code>)</strong>
+<ul>
+<li>Existing dependency, lockfile, and <code>nix eval</code> checks
+(<code>src/env_check.ml</code>).</li>
+<li>Verify any required serializer/verifier dependencies are declared in
+<code>tproject.toml</code> (pure Nix path only — never host-side
+installs).</li>
+</ul></li>
+<li><strong>Phase 3 — Derivation build / execution
+(<code>build_pipeline</code>)</strong>
+<ul>
+<li>Inside the hermetic Nix sandbox: verify inputs -&gt; run node -&gt;
+verify outputs -&gt; write <code>$out/contract.json</code> and
+<code>$out/evidence.json</code>.</li>
+<li><strong>Content-addressed provenance for free:</strong> because the
+serialized contract is part of the Nix derivation inputs, modifying a
+contract automatically changes the <code>.drv</code> hash and
+invalidates stale cached builds. The Nix store path
+(<code>/nix/store/&lt;hash&gt;-&lt;node&gt;</code>) cryptographically
+links source code, inputs, environment, contract, and evidence — stale
+evidence from a different version cannot be silently reused.</li>
+</ul></li>
+</ol>
+<h3
+id="separate-enforcement-policy-from-verification-authority-trust-hierarchy">4.
+Separate enforcement policy from verification authority (trust
+hierarchy)</h3>
+<p>A single enum mixing <code>required</code>, <code>checked</code>,
+<code>proven</code>, and <code>assumed</code> conflates two orthogonal
+concepts (a contract can be <em>both</em> required and runtime-checked,
+or required and formally proven). Splitting them keeps policy and trust
+explicit:</p>
+<h4
+id="axis-1-enforcement-policy-user-declared-on-a-contract-or-rule">Axis
+1 — Enforcement policy (user-declared on a contract or rule)</h4>
+<table>
+<colgroup>
+<col style="width: 50%" />
+<col style="width: 50%" />
+</colgroup>
+<thead>
+<tr>
+<th>Policy</th>
+<th>Behaviour on failure</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>strict</code></td>
+<td>Fails the check and blocks downstream nodes from running.</td>
+</tr>
+<tr>
+<td><code>soft</code></td>
+<td>Integrates with T’s first-class soft-fail model: produces a
+structured <code>VError</code> JSON artifact
+(<code>code = "AssertionError"</code>,
+<code>context.kind = "ContractError"</code>,
+<code>context.policy = "soft"</code>) + <code>$out/evidence.json</code>
+so <code>collect_errors(p)</code> and <code>?\|&gt;</code> can inspect
+or recover.</td>
+</tr>
+<tr>
+<td><code>warn</code></td>
+<td>Emits a <code>node_warning</code> (visible via
+<code>explain(p.node)</code> and <code>expect_warning()</code>) and
+allows downstream execution.</td>
+</tr>
+<tr>
+<td><code>assume</code></td>
+<td>Declared for static compatibility and documentation, not checked at
+runtime; explicitly marked unverified in evidence and provenance.</td>
+</tr>
+</tbody>
+</table>
+<h4
+id="axis-2-verification-authority-machine-recorded-in-outevidence.json">Axis
+2 — Verification authority (machine-recorded in
+<code>$out/evidence.json</code>)</h4>
+<table>
+<colgroup>
+<col style="width: 50%" />
+<col style="width: 50%" />
+</colgroup>
+<thead>
+<tr>
+<th>Authority</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>static</code></td>
+<td>Planned / conceptual: checks discharged statically by
+<code>t check</code> (not emitted inside <code>$out/evidence.json</code>
+today).</td>
+</tr>
+<tr>
+<td><code>t_verified</code></td>
+<td>Independently verified on the serialized tabular artifact (Arrow
+IPC/Feather, Parquet, CSV, JSON) by <code>tBin</code>
+(<code>t verify</code>) inside the Nix sandbox.</td>
+</tr>
+<tr>
+<td><code>runtime_verified</code></td>
+<td>Verified inside R, Python, or Julia by the <code>tlang</code>
+companion package (records runtime + package versions as trust
+dependencies).</td>
+</tr>
+<tr>
+<td><code>assumed</code></td>
+<td>Accepted without runtime verification; never presented as
+verified.</td>
+</tr>
+<tr>
+<td><code>proven</code></td>
+<td>Reserved for future formal/symbolic proofs over a pure subset of T
+<code>colcraft</code> transformations.</td>
+</tr>
+</tbody>
+</table>
+<h3 id="relational-input-to-output-invariants">5. Relational
+(input-to-output) invariants</h3>
+<p>Invariants like <code>row_count_preserved</code> are <strong>binary
+relations</strong> between an upstream input and the node’s output, not
+unary properties of the output alone.</p>
+<ul>
+<li>In multi-dependency nodes, relational invariants must name the
+upstream node explicitly
+(e.g. <code>row_count_preserved(from = raw)</code>,
+<code>keys_subset_of(from = raw, col = "id")</code>).</li>
+<li>Inside the Nix derivation, upstream <code>$DEP/artifact</code> and
+<code>$DEP/meta</code> are already mounted read-only, so
+<code>tBin</code> can check relational invariants directly in the
+post-step without duplicating input data.</li>
+</ul>
+<hr />
+<h2 id="synergies-unique-to-t">Synergies Unique to T</h2>
+<ol type="1">
+<li><strong>Closing <code>t check --schema</code> blind spots:</strong>
+<code>out_contract</code> gives <code>src/schema_check.ml</code> (and
+<code>t-lsp</code>) exact schemas across foreign nodes and custom verbs
+<em>before</em> any build occurs, upgrading
+<code>--hydrate-foreign</code> from a post-build workaround to a
+first-class static guarantee.</li>
+<li><strong>Contract-driven fuzzing with
+<code>propcraft</code>:</strong> Because <code>propcraft</code> already
+constructs Arrow DataFrames from declarative Dict specs
+(<code>prop_gen_df</code>), a node’s <code>in_contract</code> can
+synthesize valid and boundary-case DataFrames to test nodes before real
+data arrives.</li>
+<li><strong>Audit-grade <code>t provenance</code> bundles:</strong>
+Reading <code>$out/evidence.json</code> alongside <code>$out/meta</code>
+in <code>src/package_manager/provenance.ml</code> automatically enriches
+RO-Crate 1.1 and CycloneDX 1.5 exports with per-node verification
+results and trust declarations (<code>t_verified</code> vs
+<code>runtime_verified</code> vs <code>assumed</code>).</li>
+</ol>
+<hr />
+<h2 id="suggested-implementation-roadmap">Suggested Implementation
+Roadmap</h2>
+<table>
+<colgroup>
+<col style="width: 33%" />
+<col style="width: 33%" />
+<col style="width: 33%" />
+</colgroup>
+<thead>
+<tr>
+<th>Stage</th>
+<th>Scope</th>
+<th>Value delivered</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>1. Contract model &amp; JSON wire format</strong></td>
+<td>Declarative T <code>contract(...)</code> values (columns, normalized
+types shared with <code>semantic_type.ml</code> /
+<code>schema_check.ml</code>, <code>na_allowed</code>, bounds, sets,
+uniqueness, row counts, relational invariants, enforcement policy) +
+canonical JSON serialization.</td>
+<td>Shared language-independent contract representation.</td>
+</tr>
+<tr>
+<td><strong>2. Pre-build static compatibility
+(<code>t check --schema</code>)</strong></td>
+<td>Check producer <code>out_contract</code> -&gt; consumer
+<code>in_contract</code> entailment (<code>Contract_mismatch</code>
+diagnostic class in <code>diagnostics.mli</code>) and feed
+<code>out_contract</code> into downstream T column checks.</td>
+<td>Catches schema/NA/type mismatches across R, Python, Julia, and T
+before any Nix build.</td>
+</tr>
+<tr>
+<td><strong>3. T-owned artifact verifier in Nix
+derivations</strong></td>
+<td>Invoke <code>tBin</code> inside <code>nix_emit_node.ml</code> to
+check Arrow IPC, Parquet, CSV, and JSON artifacts against contracts and
+emit <code>$out/contract.json</code> +
+<code>$out/evidence.json</code>.</td>
+<td>Covers R, Python, Julia, T, and Shell tabular nodes in one OCaml
+implementation with highest trust.</td>
+</tr>
+<tr>
+<td><strong>4. Introspection &amp; provenance integration</strong></td>
+<td>Surface evidence in <code>explain(p.node)</code>,
+<code>pipeline_overview()</code>, <code>t-lsp</code> hover, and
+<code>t provenance</code> (RO-Crate / SBOM); unify
+<code>r_save_meta</code>/<code>py_save_meta</code>/<code>jl_save_meta</code>
+DataFrame metadata (<code>columns</code>, <code>dtypes</code>,
+<code>na_counts</code>).</td>
+<td>End-to-end observability and auditable provenance.</td>
+</tr>
+<tr>
+<td><strong>5. Runtime hooks in existing <code>tlang</code>
+packages</strong></td>
+<td>Add opt-in checking helpers to <code>r-package/</code>,
+<code>py-package/</code>, and <code>jl-package/</code> for opaque
+runtime objects (models, matrices, non-Arrow artifacts), emitting
+<code>runtime_verified</code> evidence.</td>
+<td>Extends contracts beyond tabular/Arrow boundaries.</td>
+</tr>
+<tr>
+<td><strong>6. Advanced verification (future)</strong></td>
+<td><code>propcraft</code> test-data synthesis from
+<code>in_contract</code>; static/symbolic proofs for pure
+<code>colcraft</code> subsets (e.g.,
+<code>mutate</code>/<code>arrange</code> proving
+<code>row_count_preserved</code>, <code>drop_na($x)</code> proving
+<code>na_allowed = false</code>).</td>
+<td>Upgrades selected guarantees from <code>t_verified</code> to
+<code>static</code> / <code>proven</code>.</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2 id="resolved-design-decisions">Resolved Design Decisions</h2>
+<ol type="1">
+<li><strong>Hard-fail vs. soft-fail default for <code>strict</code>
+contracts:</strong> <code>strict</code> (the default) exits the Nix
+derivation with code <code>1</code> so Nix never caches a bad artifact.
+Opt into <code>policy = "soft"</code> when you want a
+<code>VError</code> artifact for <code>collect_errors(p)</code> or
+<code>?|&gt;</code>.</li>
+<li><strong>Attachment ergonomics:</strong> Contracts attach via
+<code>in_contract</code> and <code>out_contract</code> named arguments
+on <code>node</code>, <code>rn</code>, <code>pyn</code>,
+<code>jln</code>, <code>qn</code>, and <code>shn</code>, using
+first-class <code>contract(...)</code> and <code>col(...)</code>
+values.</li>
+<li><strong>v1 scope:</strong> Purely declarative vocabulary
+(<code>columns</code>, <code>na_allowed</code>, <code>unique</code>,
+numeric <code>min</code>/<code>max</code>, <code>in_set</code>,
+<code>row_count_preserved</code>, <code>keys_subset_of</code>) so static
+entailment in <code>t check --schema</code> stays decidable.</li>
+</ol>
+</div>
+<footer>
+    <p>Best viewed with a sense of curiosity.</p>
+    <a href="https://github.com/b-rodrigues/tlang">View Source on GitHub</a>
+</footer>
+
+<script>
+    document.addEventListener("DOMContentLoaded", function () {
+        const blocks = document.querySelectorAll("pre");
+        for (const block of blocks) {
+            const button = document.createElement("button");
+            button.className = "copy-btn";
+            button.innerText = "COPY";
+
+            button.addEventListener("click", () => {
+                // Get pre content excluding the button specifically
+                // Since button is not inside a potential code tag if pandoc produces <pre><code>
+                // but if we use innerText on pre, we might get the button's text too.
+                const clone = block.cloneNode(true);
+                const btnInClone = clone.querySelector(".copy-btn");
+                if (btnInClone) btnInClone.remove();
+
+                const code = clone.innerText.trim();
+
+                navigator.clipboard.writeText(code).then(() => {
+                    button.innerText = "COPIED!";
+                    setTimeout(() => { button.innerText = "COPY"; }, 2000);
+                }).catch((err) => {
+                    console.error("Failed to copy!", err);
+                });
+            });
+
+            block.appendChild(button);
+        }
+    });
+</script>
+</body>
+</html>

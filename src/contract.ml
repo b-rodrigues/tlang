@@ -1,0 +1,778 @@
+(* src/contract.ml *)
+(* Node-level contracts: canonical wire format, static entailment, and
+   T-owned artifact verification (Arrow IPC / Parquet / CSV / JSON). *)
+
+open Ast
+
+let policy_to_string = function
+  | PolicyStrict -> "strict"
+  | PolicySoft -> "soft"
+  | PolicyWarn -> "warn"
+  | PolicyAssume -> "assume"
+
+let policy_of_string = function
+  | "strict" -> Ok PolicyStrict
+  | "soft" -> Ok PolicySoft
+  | "warn" -> Ok PolicyWarn
+  | "assume" -> Ok PolicyAssume
+  | s ->
+      Error
+        (Printf.sprintf
+           "Unknown contract policy `%s`. Valid policies: strict, soft, warn, assume."
+           s)
+
+let trim_lower s = String.lowercase_ascii (String.trim s)
+
+let normalize_type s =
+  match trim_lower s with
+  | "int" | "integer" | "int64" | "int32" | "int16" | "int8" | "long" -> Ok "int"
+  | "double" | "float" | "float64" | "float32" | "numeric" | "number" | "real" ->
+      Ok "double"
+  | "string" | "character" | "str" | "utf8" | "factor" | "object" -> Ok "string"
+  | "bool" | "boolean" | "logical" -> Ok "bool"
+  | "date" -> Ok "date"
+  | "datetime" | "timestamp" -> Ok "datetime"
+  | other ->
+      Error
+        (Printf.sprintf
+           "Unknown contract column type `%s`. Valid types: int, double, string, bool, date, datetime."
+           other)
+
+let arrow_type_to_contract_type = function
+  | Arrow_table.ArrowInt64 -> Some "int"
+  | Arrow_table.ArrowFloat64 -> Some "double"
+  | Arrow_table.ArrowBoolean -> Some "bool"
+  | Arrow_table.ArrowString | Arrow_table.ArrowDictionary -> Some "string"
+  | Arrow_table.ArrowDate -> Some "date"
+  | Arrow_table.ArrowTimestamp _ -> Some "datetime"
+  | Arrow_table.ArrowNA | Arrow_table.ArrowList _ | Arrow_table.ArrowStruct _ -> None
+
+let contract_type_matches ~expected ~actual =
+  expected = actual
+  || (expected = "double" && actual = "int")
+
+(* ---------- Canonical JSON ---------- *)
+
+let json_to_float_opt = function
+  | `Float f -> Some f
+  | `Int i -> Some (float_of_int i)
+  | `Intlit s -> (try Some (float_of_string s) with Failure _ -> None)
+  | _ -> None
+
+let opt_float_json = function Some f -> `Float f | None -> `Null
+let opt_string_json = function Some s -> `String s | None -> `Null
+
+let column_to_json (c : column_contract) : Yojson.Safe.t =
+  `Assoc [
+    ("name", `String c.cc_name);
+    ("type", `String c.cc_type);
+    ("na_allowed", `Bool c.cc_na_allowed);
+    ("min", opt_float_json c.cc_min);
+    ("max", opt_float_json c.cc_max);
+    ("in_set", match c.cc_in_set with Some xs -> `List (List.map (fun s -> `String s) xs) | None -> `Null);
+    ("unique", `Bool c.cc_unique);
+  ]
+
+let invariant_to_json = function
+  | InvRowCountPreserved { from_node } ->
+      `Assoc [
+        ("kind", `String "row_count_preserved");
+        ("from", opt_string_json from_node);
+      ]
+  | InvKeysSubsetOf { from_node; col } ->
+      `Assoc [
+        ("kind", `String "keys_subset_of");
+        ("from", opt_string_json from_node);
+        ("col", `String col);
+      ]
+
+let to_json (c : contract) : Yojson.Safe.t =
+  `Assoc [
+    ("schema_version", `String "1.0");
+    ("name", opt_string_json c.c_name);
+    ("policy", `String (policy_to_string c.c_policy));
+    ("columns", `List (List.map column_to_json c.c_columns));
+    ("invariants", `List (List.map invariant_to_json c.c_invariants));
+  ]
+
+let to_string (c : contract) : string = Yojson.Safe.to_string (to_json c)
+
+let column_of_json (j : Yojson.Safe.t) : (column_contract, string) result =
+  match j with
+  | `Assoc pairs ->
+      let str key =
+        match List.assoc_opt key pairs with
+        | Some (`String s) -> Ok s
+        | _ -> Error (Printf.sprintf "Contract column is missing string field `%s`." key)
+      in
+      let bool_or key default =
+        match List.assoc_opt key pairs with
+        | Some (`Bool b) -> b
+        | _ -> default
+      in
+      let opt_num key =
+        match List.assoc_opt key pairs with
+        | Some v -> json_to_float_opt v
+        | None -> None
+      in
+      let in_set =
+        match List.assoc_opt "in_set" pairs with
+        | Some (`List xs) ->
+            Some (List.filter_map (function `String s -> Some s | `Int i -> Some (string_of_int i) | `Float f -> Some (string_of_float f) | _ -> None) xs)
+        | _ -> None
+      in
+      (match str "name", str "type" with
+       | Error e, _ | _, Error e -> Error e
+       | Ok name, Ok raw_type ->
+           (match normalize_type raw_type with
+            | Error e -> Error e
+            | Ok cc_type ->
+                Ok {
+                  cc_name = name;
+                  cc_type;
+                  cc_na_allowed = bool_or "na_allowed" true;
+                  cc_min = opt_num "min";
+                  cc_max = opt_num "max";
+                  cc_in_set = in_set;
+                  cc_unique = bool_or "unique" false;
+                }))
+  | _ -> Error "Contract column entry must be a JSON object."
+
+let invariant_of_json (j : Yojson.Safe.t) : (contract_invariant, string) result =
+  match j with
+  | `Assoc pairs ->
+      let kind =
+        match List.assoc_opt "kind" pairs with
+        | Some (`String s) -> s
+        | _ -> ""
+      in
+      let from_node =
+        match List.assoc_opt "from" pairs with
+        | Some (`String s) -> Some s
+        | _ -> None
+      in
+      (match kind with
+       | "row_count_preserved" -> Ok (InvRowCountPreserved { from_node })
+       | "keys_subset_of" ->
+           (match List.assoc_opt "col" pairs with
+            | Some (`String col) -> Ok (InvKeysSubsetOf { from_node; col })
+            | _ -> Error "Invariant `keys_subset_of` is missing string field `col`.")
+       | other ->
+           Error (Printf.sprintf "Unknown contract invariant kind `%s`." other))
+  | _ -> Error "Contract invariant entry must be a JSON object."
+
+let of_json (j : Yojson.Safe.t) : (contract, string) result =
+  match j with
+  | `Assoc pairs ->
+      let name =
+        match List.assoc_opt "name" pairs with
+        | Some (`String s) when s <> "" -> Some s
+        | _ -> None
+      in
+      let policy_res =
+        match List.assoc_opt "policy" pairs with
+        | Some (`String s) -> policy_of_string s
+        | None -> Ok PolicyStrict
+        | Some _ -> Error "Contract field `policy` must be a string."
+      in
+      let columns_res =
+        match List.assoc_opt "columns" pairs with
+        | Some (`List xs) ->
+            let rec go acc = function
+              | [] -> Ok (List.rev acc)
+              | x :: rest ->
+                  (match column_of_json x with
+                   | Ok c -> go (c :: acc) rest
+                   | Error e -> Error e)
+            in
+            go [] xs
+        | None -> Ok []
+        | Some _ -> Error "Contract field `columns` must be a list."
+      in
+      let invariants_res =
+        match List.assoc_opt "invariants" pairs with
+        | Some (`List xs) ->
+            let rec go acc = function
+              | [] -> Ok (List.rev acc)
+              | x :: rest ->
+                  (match invariant_of_json x with
+                   | Ok i -> go (i :: acc) rest
+                   | Error e -> Error e)
+            in
+            go [] xs
+        | None -> Ok []
+        | Some _ -> Error "Contract field `invariants` must be a list."
+      in
+      (match policy_res, columns_res, invariants_res with
+       | Error e, _, _ | _, Error e, _ | _, _, Error e -> Error e
+       | Ok c_policy, Ok c_columns, Ok c_invariants ->
+           Ok { c_name = name; c_columns; c_invariants; c_policy })
+  | _ -> Error "Contract must be a JSON object."
+
+let of_string (s : string) : (contract, string) result =
+  try of_json (Yojson.Safe.from_string s)
+  with Yojson.Json_error msg -> Error (Printf.sprintf "Invalid contract JSON: %s" msg)
+
+(* ---------- Static entailment (producer out_contract -> consumer in_contract) ---------- *)
+
+let check_entailment ~producer ~consumer : string list =
+  let errors = ref [] in
+  let add fmt = Printf.ksprintf (fun s -> errors := s :: !errors) fmt in
+  List.iter (fun (req : column_contract) ->
+    match List.find_opt (fun (p : column_contract) -> p.cc_name = req.cc_name) producer.c_columns with
+    | None ->
+        add "Contract column `%s` is required by the consumer contract but is not guaranteed by the producer contract (available: %s)."
+          req.cc_name
+          (String.concat ", " (List.map (fun c -> c.cc_name) producer.c_columns))
+    | Some (prod : column_contract) ->
+        if not (contract_type_matches ~expected:req.cc_type ~actual:prod.cc_type) then
+          add "Column `%s` type mismatch: producer promises `%s`, consumer requires `%s`."
+            req.cc_name prod.cc_type req.cc_type;
+        if (not req.cc_na_allowed) && prod.cc_na_allowed then
+          add "Column `%s` may contain NA values in the producer contract, but the consumer contract requires na_allowed = false."
+            req.cc_name;
+        (match req.cc_unique, prod.cc_unique with
+         | true, false ->
+             add "Column `%s` is declared unique by the consumer contract, but the producer contract does not guarantee uniqueness."
+               req.cc_name
+         | _ -> ());
+        (match req.cc_min with
+         | Some req_min ->
+             (match prod.cc_min with
+              | Some prod_min when prod_min >= req_min -> ()
+              | _ ->
+                  add "Column `%s` lower bound mismatch: consumer requires min >= %g, producer only guarantees %s."
+                    req.cc_name req_min
+                    (match prod.cc_min with Some v -> Printf.sprintf "min >= %g" v | None -> "no lower bound"))
+         | None -> ());
+        (match req.cc_max with
+         | Some req_max ->
+             (match prod.cc_max with
+              | Some prod_max when prod_max <= req_max -> ()
+              | _ ->
+                  add "Column `%s` upper bound mismatch: consumer requires max <= %g, producer only guarantees %s."
+                    req.cc_name req_max
+                    (match prod.cc_max with Some v -> Printf.sprintf "max <= %g" v | None -> "no upper bound"))
+         | None -> ());
+        (match req.cc_in_set with
+         | Some req_set ->
+             (match prod.cc_in_set with
+              | Some prod_set ->
+                  let extra = List.filter (fun v -> not (List.mem v req_set)) prod_set in
+                  if extra <> [] then
+                    add "Column `%s` allowed set mismatch: producer permits [%s] which is outside consumer's allowed set [%s]."
+                      req.cc_name (String.concat ", " extra) (String.concat ", " req_set)
+              | None ->
+                  add "Column `%s` value set is constrained by the consumer contract, but the producer contract declares no `in_set`."
+                    req.cc_name)
+         | None -> ())
+  ) consumer.c_columns;
+  List.rev !errors
+
+(* ---------- Verification checks ---------- *)
+
+type check_entry = {
+  chk_name : string;
+  chk_passed : bool;
+  chk_message : string;
+  chk_expected : string option;
+  chk_actual : string option;
+}
+
+type verification = {
+  ver_status : string;       (* "pass" | "fail" | "unverified" *)
+  ver_authority : string;    (* "t_verified" | "assumed" *)
+  ver_checks : check_entry list;
+}
+
+let check_entry_json (e : check_entry) : Yojson.Safe.t =
+  `Assoc [
+    ("name", `String e.chk_name);
+    ("passed", `Bool e.chk_passed);
+    ("message", `String e.chk_message);
+    ("expected", opt_string_json e.chk_expected);
+    ("actual", opt_string_json e.chk_actual);
+  ]
+
+let verification_has_failure (v : verification) =
+  List.exists (fun e -> not e.chk_passed) v.ver_checks
+
+let status_of_verification (v : verification) =
+  if v.ver_checks = [] then "unverified"
+  else if verification_has_failure v then "fail"
+  else "pass"
+
+(* Value extraction from column_data *)
+type scalar =
+  | SInt of int
+  | SFloat of float
+  | SString of string
+  | SBool of bool
+  | SNone
+
+let column_scalars = function
+  | Arrow_table.IntColumn a -> Array.map (function Some i -> SInt i | None -> SNone) a
+  | Arrow_table.FloatColumn a -> Array.map (function Some f -> SFloat f | None -> SNone) a
+  | Arrow_table.BoolColumn a -> Array.map (function Some b -> SBool b | None -> SNone) a
+  | Arrow_table.StringColumn a -> Array.map (function Some s -> SString s | None -> SNone) a
+  | Arrow_table.DateColumn a -> Array.map (function Some i -> SInt i | None -> SNone) a
+  | Arrow_table.DatetimeColumn (a, _) -> Array.map (function Some i -> SInt (Int64.to_int i) | None -> SNone) a
+  | Arrow_table.NAColumn n -> Array.make n SNone
+  | Arrow_table.DictionaryColumn (ids, levels, _) ->
+      Array.map (function
+        | Some i -> (match List.nth_opt levels i with Some s -> SString s | None -> SString (string_of_int i))
+        | None -> SNone) ids
+  | Arrow_table.ListColumn a -> Array.map (fun _ -> SNone) a
+
+let scalar_to_float = function
+  | SInt i -> Some (float_of_int i)
+  | SFloat f -> Some f
+  | _ -> None
+
+let scalar_to_string = function
+  | SString s -> s
+  | SInt i -> string_of_int i
+  | SFloat f -> Printf.sprintf "%.15g" f
+  | SBool true -> "true"
+  | SBool false -> "false"
+  | SNone -> "NA"
+
+let is_none = function SNone -> true | _ -> false
+
+let find_column_data (tbl : Arrow_table.t) (name : string) =
+  Arrow_table.get_column tbl name
+
+let find_arrow_type (tbl : Arrow_table.t) (name : string) =
+  List.assoc_opt name tbl.Arrow_table.schema
+
+(* Verify a table against a contract. Returns checks; assumed policy yields
+   no checks (status unverified). *)
+let verify_table ~(authority : string) (c : contract) (tbl : Arrow_table.t) : verification =
+  if c.c_policy = PolicyAssume then
+    { ver_status = "unverified"; ver_authority = "assumed"; ver_checks = [] }
+  else begin
+    let checks = ref [] in
+    let add name passed message expected actual =
+      checks := { chk_name = name; chk_passed = passed; chk_message = message;
+                  chk_expected = expected; chk_actual = actual } :: !checks
+    in
+    add "schema_columns" true
+      (Printf.sprintf "Table has %d column(s)" (List.length tbl.Arrow_table.schema))
+      (Some (String.concat ", " (List.map (fun col -> col.cc_name) c.c_columns)))
+      (Some (String.concat ", " (List.map fst tbl.Arrow_table.schema)));
+    let verify_column (col : column_contract) =
+      let col_label = col.cc_name in
+      match find_column_data tbl col_label with
+      | None ->
+          add ("column:" ^ col_label ^ ":exists") false
+            (Printf.sprintf "Column `%s` is missing from the artifact." col_label)
+            (Some col_label) None
+      | Some data ->
+          let scalars = column_scalars data in
+          let type_check =
+            match find_arrow_type tbl col_label with
+            | None ->
+                (false, Printf.sprintf "Column `%s` has no recorded schema type." col_label, None)
+            | Some arrow_ty ->
+                (match arrow_type_to_contract_type arrow_ty with
+                 | None ->
+                     (false, Printf.sprintf "Column `%s` has a non-tabular Arrow type." col_label, None)
+                 | Some actual_type ->
+                     (contract_type_matches ~expected:col.cc_type ~actual:actual_type,
+                      Printf.sprintf "Column `%s` type is %s (expected %s)." col_label actual_type col.cc_type,
+                      Some actual_type))
+          in
+          let (type_ok, type_msg, actual_type) = type_check in
+          add ("column:" ^ col_label ^ ":type") type_ok type_msg
+            (Some col.cc_type) actual_type;
+          let na_count = Array.fold_left (fun acc s -> if is_none s then acc + 1 else acc) 0 scalars in
+          if not col.cc_na_allowed then
+            let na_msg =
+              if na_count = 0 then
+                Printf.sprintf "Column `%s` has no NA values." col_label
+              else
+                Printf.sprintf "Column `%s` contains %d NA value(s) but na_allowed = false." col_label na_count
+            in
+            add ("column:" ^ col_label ^ ":na_allowed") (na_count = 0)
+              na_msg (Some "0 NA") (Some (string_of_int na_count));
+          if col.cc_unique then begin
+            let seen = Hashtbl.create 16 in
+            let dup = ref None in
+            Array.iter (fun s ->
+              if !dup = None && not (is_none s) then begin
+                let key = scalar_to_string s in
+                if Hashtbl.mem seen key then dup := Some key else Hashtbl.add seen key ()
+              end) scalars;
+            match !dup with
+            | None ->
+                add ("column:" ^ col_label ^ ":unique") true
+                  (Printf.sprintf "Column `%s` values are unique." col_label)
+                  (Some "unique") (Some "unique")
+            | Some d ->
+                add ("column:" ^ col_label ^ ":unique") false
+                  (Printf.sprintf "Column `%s` contains duplicate value `%s`." col_label d)
+                  (Some "unique") (Some ("duplicate:" ^ d))
+          end;
+          begin match col.cc_min, col.cc_max with
+          | None, None -> ()
+          | Some lo, Some hi when Float.is_nan lo || Float.is_nan hi ->
+              add ("column:" ^ col_label ^ ":bounds") false
+                (Printf.sprintf "Contract bounds for `%s` contain NaN." col_label)
+                (Some (Printf.sprintf "min=%g,max=%g" lo hi)) None
+          | Some lo, None when Float.is_nan lo ->
+              add ("column:" ^ col_label ^ ":bounds") false
+                (Printf.sprintf "Contract lower bound for `%s` is NaN." col_label)
+                (Some (Printf.sprintf "min=%g" lo)) None
+          | None, Some hi when Float.is_nan hi ->
+              add ("column:" ^ col_label ^ ":bounds") false
+                (Printf.sprintf "Contract upper bound for `%s` is NaN." col_label)
+                (Some (Printf.sprintf "max=%g" hi)) None
+          | Some lo, Some hi when lo > hi ->
+              add ("column:" ^ col_label ^ ":bounds") false
+                (Printf.sprintf "Contract bounds for `%s` are impossible: min (%g) > max (%g)." col_label lo hi)
+                (Some (Printf.sprintf "min=%g,max=%g" lo hi)) None
+          | _ ->
+              let is_numeric = (col.cc_type = "int" || col.cc_type = "double") in
+              if not is_numeric then
+                add ("column:" ^ col_label ^ ":bounds") false
+                  (Printf.sprintf "Contract bounds for `%s` are only supported on numeric columns (int, double), got `%s`." col_label col.cc_type)
+                  (Some "numeric column") (Some col.cc_type)
+              else begin
+                let bad = ref None in
+                Array.iter (fun s ->
+                  if !bad = None then begin
+                    match scalar_to_float s with
+                    | None -> ()
+                    | Some v when Float.is_nan v ->
+                        bad := Some "value is NaN"
+                    | Some v ->
+                        (match col.cc_min with
+                         | Some lo when not (v >= lo) -> bad := Some (Printf.sprintf "value %g < min %g" v lo)
+                         | _ ->
+                             (match col.cc_max with
+                              | Some hi when not (v <= hi) -> bad := Some (Printf.sprintf "value %g > max %g" v hi)
+                              | _ -> ()))
+                  end) scalars;
+                (match !bad with
+                 | None ->
+                     add ("column:" ^ col_label ^ ":bounds") true
+                       (Printf.sprintf "Column `%s` respects declared bounds." col_label)
+                       (Some "within bounds") (Some "within bounds")
+                 | Some msg ->
+                     add ("column:" ^ col_label ^ ":bounds") false
+                       (Printf.sprintf "Column `%s` violates declared bounds: %s." col_label msg)
+                       (Some "within bounds") (Some msg))
+              end
+          end;
+          begin match col.cc_in_set with
+          | None -> ()
+          | Some allowed ->
+              let invalid = ref None in
+              Array.iter (fun s ->
+                if !invalid = None && not (is_none s) then begin
+                  let v = scalar_to_string s in
+                  if not (List.mem v allowed) then invalid := Some v
+                end) scalars;
+              (match !invalid with
+               | None ->
+                   add ("column:" ^ col_label ^ ":in_set") true
+                     (Printf.sprintf "Column `%s` values are within the declared set." col_label)
+                     (Some (String.concat "," allowed)) (Some "within set")
+               | Some v ->
+                   add ("column:" ^ col_label ^ ":in_set") false
+                     (Printf.sprintf "Column `%s` contains value `%s` not in the declared set [%s]." col_label v (String.concat ", " allowed))
+                     (Some (String.concat "," allowed)) (Some v))
+          end
+    in
+    List.iter verify_column c.c_columns;
+    let ver_checks = List.rev !checks in
+    let pass = List.for_all (fun e -> e.chk_passed) ver_checks in
+    { ver_status = (if pass then "pass" else "fail"); ver_authority = authority; ver_checks }
+  end
+let verify_invariants ~(out_table : Arrow_table.t) ~(dep_tables : (string * Arrow_table.t) list)
+    (c : contract) : check_entry list =
+  if c.c_policy = PolicyAssume then []
+  else
+    List.map (fun inv ->
+      match inv with
+      | InvRowCountPreserved { from_node } ->
+          let dep_name = from_node in
+          let find_dep () =
+            match dep_name with
+            | Some n -> List.assoc_opt n dep_tables
+            | None -> (match dep_tables with (_, t) :: _ -> Some t | [] -> None)
+          in
+          (match find_dep () with
+           | None ->
+               { chk_name = "invariant:row_count_preserved"; chk_passed = false;
+                 chk_message = "Cannot verify row_count_preserved: no upstream dep artifact is available.";
+                 chk_expected = None; chk_actual = None }
+           | Some dep_tbl ->
+               let ok = out_table.Arrow_table.nrows = dep_tbl.Arrow_table.nrows in
+               { chk_name = "invariant:row_count_preserved"; chk_passed = ok;
+                 chk_message =
+                   Printf.sprintf "Output has %d row(s); upstream has %d row(s)."
+                     out_table.Arrow_table.nrows dep_tbl.Arrow_table.nrows;
+                 chk_expected = Some (string_of_int dep_tbl.Arrow_table.nrows);
+                 chk_actual = Some (string_of_int out_table.Arrow_table.nrows) })
+      | InvKeysSubsetOf { from_node; col } ->
+          let find_dep () =
+            match from_node with
+            | Some n -> List.assoc_opt n dep_tables
+            | None -> (match dep_tables with (_, t) :: _ -> Some t | [] -> None)
+          in
+          (match find_dep (), find_column_data out_table col with
+           | None, _ ->
+               { chk_name = "invariant:keys_subset_of"; chk_passed = false;
+                 chk_message = "Cannot verify keys_subset_of: no upstream dep artifact is available.";
+                 chk_expected = None; chk_actual = None }
+           | _, None ->
+               { chk_name = "invariant:keys_subset_of"; chk_passed = false;
+                 chk_message = Printf.sprintf "Output column `%s` for keys_subset_of is missing." col;
+                 chk_expected = None; chk_actual = None }
+           | Some dep_tbl, Some out_data ->
+               (match find_column_data dep_tbl col with
+                | None ->
+                    { chk_name = "invariant:keys_subset_of"; chk_passed = false;
+                      chk_message = Printf.sprintf "Upstream column `%s` for keys_subset_of is missing." col;
+                      chk_expected = None; chk_actual = None }
+                | Some dep_data ->
+                    let dep_keys = Hashtbl.create 32 in
+                    Array.iter (fun s -> if not (is_none s) then Hashtbl.replace dep_keys (scalar_to_string s) ()) (column_scalars dep_data);
+                    let outlier = ref None in
+                    Array.iter (fun s ->
+                      if !outlier = None && not (is_none s) then
+                        let k = scalar_to_string s in
+                        if not (Hashtbl.mem dep_keys k) then outlier := Some k) (column_scalars out_data);
+                    (match !outlier with
+                     | None ->
+                         { chk_name = "invariant:keys_subset_of"; chk_passed = true;
+                           chk_message = Printf.sprintf "Column `%s` keys are a subset of the upstream keys." col;
+                           chk_expected = None; chk_actual = None }
+                     | Some k ->
+                         { chk_name = "invariant:keys_subset_of"; chk_passed = false;
+                           chk_message = Printf.sprintf "Column `%s` contains key `%s` not present upstream." col k;
+                           chk_expected = None; chk_actual = Some k })))
+    ) c.c_invariants
+
+(* ---------- Artifact loading ---------- *)
+
+let read_prefix path n =
+  try
+    let ic = open_in_bin path in
+    Fun.protect ~finally:(fun () -> close_in_noerr ic) (fun () ->
+      let len = in_channel_length ic in
+      let m = min n len in
+      if m <= 0 then Some ""
+      else Some (really_input_string ic m))
+  with Sys_error _ | End_of_file -> None
+
+let is_likely_text s =
+  let len = String.length s in
+  let rec loop i =
+    if i >= len then true
+    else
+      let code = Char.code s.[i] in
+      if code = 0 || (code < 0x20 && code <> 0x09 && code <> 0x0a && code <> 0x0d) then false
+      else loop (i + 1)
+  in
+  len > 0 && loop 0
+
+let detect_format path : (string, string) result =
+  match read_prefix path 32 with
+  | None -> Error (Printf.sprintf "Cannot read artifact `%s`." path)
+  | Some p when String.starts_with ~prefix:"ARROW1" p -> Ok "ipc"
+  | Some p when String.starts_with ~prefix:"PAR1" p -> Ok "parquet"
+  | Some p when String.length p >= 2 && p.[0] = '\x1f' && p.[1] = '\x8b' ->
+      Error "Artifact is gzip-compressed (for example an R RDS file), which is not supported for tabular contract verification. Use ^ipc, ^parquet, ^csv, or ^json."
+  | Some p when String.starts_with ~prefix:"TLANG_SERIALIZED:" p ->
+      Error "Artifact uses T's default binary serializer, which is not supported for tabular contract verification. Use ^ipc, ^parquet, ^csv, or ^json."
+  | Some p when String.length p >= 1 && p.[0] = '\x80' ->
+      Error "Artifact appears to be a Python pickle, which is not supported for tabular contract verification. Use ^ipc, ^parquet, ^csv, or ^json."
+  | Some p when
+      let t = String.trim p in
+      String.starts_with ~prefix:"{" t || String.starts_with ~prefix:"[" t -> Ok "json"
+  | Some p ->
+      let ext = String.lowercase_ascii (Filename.extension path) in
+      (match ext with
+       | ".ipc" | ".arrow" | ".feather" -> Ok "ipc"
+       | ".parquet" -> Ok "parquet"
+       | ".json" -> Ok "json"
+       | ".csv" -> Ok "csv"
+       | _ ->
+           if is_likely_text p then Ok "csv"
+           else Error "Cannot determine tabular format of artifact (use ^ipc, ^parquet, ^csv, or ^json).")
+
+let load_json_table path : (Arrow_table.t, string) result =
+  match Artifact_meta.read_small_file ~max_bytes:(16 * 1024 * 1024) path with
+  | None -> Error (Printf.sprintf "Cannot read JSON artifact `%s`." path)
+  | Some raw ->
+      (try
+         let rows_json =
+           match Yojson.Safe.from_string raw with
+           | `List rows -> rows
+           | `Assoc pairs ->
+               (* Either a list of row objects under a known key, or a column map. *)
+               let all_lists = pairs <> [] && List.for_all (fun (_, v) -> match v with `List _ -> true | _ -> false) pairs in
+               if all_lists then
+                 let n = List.fold_left (fun acc (_, v) -> match v with `List xs -> max acc (List.length xs) | _ -> acc) 0 pairs in
+                 List.init n (fun i ->
+                   `Assoc (List.map (fun (k, v) ->
+                     let cell = match v with `List xs -> (match List.nth_opt xs i with Some x -> x | None -> `Null) | _ -> `Null in
+                     (k, cell)) pairs))
+               else [ `Assoc pairs ]
+           | `Null -> []
+           | other -> [ other ]
+         in
+         let keys = ref [] in
+         List.iter (function
+           | `Assoc pairs -> List.iter (fun (k, _) -> if not (List.mem k !keys) then keys := !keys @ [k]) pairs
+           | _ -> ()) rows_json;
+         let columns =
+           List.map (fun key ->
+             let cells = List.map (function
+               | `Assoc pairs -> (match List.assoc_opt key pairs with Some v -> v | None -> `Null)
+               | _ -> `Null) rows_json in
+             let has_float = List.exists (function `Float _ -> true | _ -> false) cells in
+             let has_int = List.exists (function `Int _ | `Intlit _ -> true | _ -> false) cells in
+             let has_bool = List.exists (function `Bool _ -> true | _ -> false) cells in
+             let has_string = List.exists (function `String _ -> true | _ -> false) cells in
+             let has_complex = List.exists (function `List _ | `Assoc _ -> true | _ -> false) cells in
+             let all_ints_fit =
+               has_int && not has_float &&
+               List.for_all (function
+                 | `Null | `Int _ -> true
+                 | `Intlit s -> (match int_of_string_opt s with Some _ -> true | None -> false)
+                 | _ -> true) cells
+             in
+             let data =
+               if has_string || has_complex then
+                 Arrow_table.StringColumn (Array.of_list (List.map (function
+                   | `Null -> None
+                   | `String s -> Some s
+                   | `Int i -> Some (string_of_int i)
+                   | `Float f -> Some (Printf.sprintf "%.15g" f)
+                   | `Bool b -> Some (string_of_bool b)
+                   | j -> Some (Yojson.Safe.to_string j)) cells))
+               else if all_ints_fit then
+                 Arrow_table.IntColumn (Array.of_list (List.map (function
+                   | `Null -> None
+                   | `Int i -> Some i
+                   | `Intlit s -> int_of_string_opt s
+                   | _ -> None) cells))
+               else if has_float || has_int then
+                 Arrow_table.FloatColumn (Array.of_list (List.map (function
+                   | `Null -> None
+                   | `Int i -> Some (float_of_int i)
+                   | `Float f -> Some f
+                   | `Intlit s -> (try Some (float_of_string s) with Failure _ -> None)
+                   | _ -> None) cells))
+               else if has_bool then
+                 Arrow_table.BoolColumn (Array.of_list (List.map (function `Bool b -> Some b | _ -> None) cells))
+               else Arrow_table.NAColumn (List.length rows_json)
+             in
+             (key, data)) !keys
+         in
+         let schema = List.map (fun (k, data) -> (k, Arrow_table.column_type_of data)) columns in
+         Ok { Arrow_table.schema; columns; nrows = List.length rows_json; native_handle = None }
+       with Yojson.Json_error msg ->
+         Error (Printf.sprintf "Invalid JSON artifact `%s`: %s" path msg))
+
+let load_artifact ?(format = "auto") path : (Arrow_table.t, string) result =
+  let fmt_res =
+    if format = "auto" || format = "" then detect_format path
+    else Ok (String.lowercase_ascii format)
+  in
+  match fmt_res with
+  | Error e -> Error e
+  | Ok fmt ->
+      let res =
+        match fmt with
+        | "ipc" | "arrow" -> Arrow_io.read_ipc path
+        | "parquet" -> Arrow_io.read_parquet path
+        | "csv" -> Arrow_io.read_csv path
+        | "json" -> load_json_table path
+        | other -> Error (Printf.sprintf "Unsupported contract verification format `%s`." other)
+      in
+      match res with
+      | Error e -> Error e
+      | Ok tbl ->
+          (try Ok (Arrow_table.materialize tbl)
+           with Arrow_table.MaterializeError msg ->
+             Error (Printf.sprintf "Cannot materialize artifact `%s` for verification: %s" path msg))
+
+(* ---------- Evidence JSON ---------- *)
+
+let verification_json (v : verification) : Yojson.Safe.t =
+  `Assoc [
+    ("status", `String v.ver_status);
+    ("authority", `String v.ver_authority);
+    ("checks", `List (List.map check_entry_json v.ver_checks));
+  ]
+
+let checks_status (checks : check_entry list) =
+  if checks = [] then "unverified"
+  else if List.exists (fun e -> not e.chk_passed) checks then "fail"
+  else "pass"
+
+let evidence_to_json ~node ~(inputs : (string * contract * verification) list)
+    ~out_contract ~(out_verification : verification option) ~(invariant_checks : check_entry list)
+    ~policy : Yojson.Safe.t =
+  let output_failed =
+    (match out_verification with Some v -> verification_has_failure v | None -> false)
+    || List.exists (fun e -> not e.chk_passed) invariant_checks
+  in
+  let input_failed =
+    List.exists (fun (_, _, v) -> verification_has_failure v) inputs
+  in
+  let failed = output_failed || input_failed in
+  let status =
+    if failed then "fail"
+    else if out_verification = None && inputs = [] && invariant_checks = [] then "unverified"
+    else if (match out_verification with Some v -> v.ver_checks = [] | None -> true)
+            && inputs = []
+            && invariant_checks = []
+    then "unverified"
+    else "pass"
+  in
+  let has_any_checks =
+    (match out_verification with Some v -> v.ver_checks <> [] | None -> false)
+    || List.exists (fun (_, _, v) -> v.ver_checks <> []) inputs
+    || invariant_checks <> []
+  in
+  let authority =
+    if not has_any_checks then "assumed"
+    else "t_verified"
+  in
+  `Assoc [
+    ("schema_version", `String "1.0");
+    ("node", `String node);
+    ("policy", `String (policy_to_string policy));
+    ("status", `String status);
+    ("authority", `String authority);
+    ("inputs", `List (List.map (fun (dep, c, v) ->
+      `Assoc [("node", `String dep); ("contract", to_json c); ("verification", verification_json v)]) inputs));
+    ("output", `Assoc [
+      ("contract", match out_contract with Some c -> to_json c | None -> `Null);
+      ("verification", match out_verification with Some v -> verification_json v | None -> `Null);
+    ]);
+    ("invariants", `List (List.map check_entry_json invariant_checks));
+  ]
+
+(* ---------- Verification orchestration (shared by CLI and tests) ---------- *)
+
+let verify_contract_against_artifact ~(authority : string) (c : contract) ~format ~artifact :
+    (verification * Arrow_table.t option, string) result =
+  if c.c_policy = PolicyAssume then
+    Ok ({ ver_status = "unverified"; ver_authority = "assumed"; ver_checks = [] }, None)
+  else
+    match load_artifact ~format artifact with
+    | Error msg ->
+        Ok ({ ver_status = "fail"; ver_authority = authority;
+              ver_checks = [{
+                chk_name = "artifact_load"; chk_passed = false;
+                chk_message = Printf.sprintf "Cannot verify contract on `%s`: %s" artifact msg;
+                chk_expected = Some "readable tabular artifact"; chk_actual = Some msg;
+              }] }, None)
+    | Ok tbl ->
+        Ok (verify_table ~authority c tbl, Some tbl)

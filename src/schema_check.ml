@@ -171,16 +171,34 @@ let read_csv_schema path =
 
 let normalize_foreign_dtype raw =
   let s = String.lowercase_ascii (String.trim raw) in
-  if s = "int" || s = "integer" || s = "int64" || s = "int32" || s = "int16" || s = "int8" then Some "int"
-  else if s = "double" || s = "numeric" || s = "float" || s = "float64" || s = "float32" then Some "double"
+  if s = "int" || s = "integer" || s = "int64" || s = "int32" || s = "int16" || s = "int8" || s = "long" then Some "int"
+  else if s = "double" || s = "numeric" || s = "float" || s = "float64" || s = "float32" || s = "real" then Some "double"
   else if s = "character" || s = "string" || s = "str" || s = "object" || s = "utf8" || s = "factor" then Some "string"
   else if s = "logical" || s = "bool" || s = "boolean" then Some "bool"
+  else if s = "datetime" || s = "timestamp" then Some "datetime"
+  else if s = "date" then Some "date"
   else None
 
 let schema_of_meta_json (json_str : string) : schema option =
   try
     match Yojson.Safe.from_string json_str with
     | `Assoc pairs ->
+        let col_names =
+          match List.assoc_opt "columns" pairs with
+          | Some (`List items) -> Some items
+          | _ ->
+              (match List.assoc_opt "features" pairs with
+               | Some (`List items) -> Some items
+               | _ -> None)
+        in
+        let parsed_col_names =
+          match col_names with
+          | Some items ->
+              List.filter_map (function
+                | `String c when String.trim c <> "" -> Some (String.trim c)
+                | _ -> None) items
+          | None -> []
+        in
         let dtypes =
           match List.assoc_opt "dtypes" pairs with
           | Some (`Assoc dt) ->
@@ -192,30 +210,35 @@ let schema_of_meta_json (json_str : string) : schema option =
                      | None -> None)
                 | _ -> None
               ) dt
+          | Some (`List dt_list) ->
+              let rec zip acc names types =
+                match names, types with
+                | n :: ns, `String t :: ts ->
+                    let acc' =
+                      match normalize_foreign_dtype t with
+                      | Some nt -> (n, nt) :: acc
+                      | None -> acc
+                    in
+                    zip acc' ns ts
+                | _ :: ns, _ :: ts -> zip acc ns ts
+                | _ -> List.rev acc
+              in
+              zip [] parsed_col_names dt_list
           | _ -> []
         in
-        (match List.assoc_opt "columns" pairs with
-         | Some (`List items) ->
-             let cols =
-               List.filter_map (function
-                 | `String c when String.trim c <> "" ->
-                     let name = String.trim c in
-                     Some { sc_name = name; sc_type = List.assoc_opt name dtypes }
-                 | _ -> None
-               ) items
-             in
-             if cols <> [] then Some cols else None
-         | _ ->
-             (match List.assoc_opt "schema" pairs with
-              | Some (`Assoc fields) ->
-                  let cols =
-                    List.filter_map (fun (k, v) ->
-                      let ty = match v with `String t -> normalize_foreign_dtype t | _ -> None in
-                      if String.trim k <> "" then Some { sc_name = String.trim k; sc_type = ty } else None
-                    ) fields
-                  in
-                  if cols <> [] then Some cols else None
-              | _ -> None))
+        if parsed_col_names <> [] then
+          Some (List.map (fun name -> { sc_name = name; sc_type = List.assoc_opt name dtypes }) parsed_col_names)
+        else
+          (match List.assoc_opt "schema" pairs with
+           | Some (`Assoc fields) ->
+               let cols =
+                 List.filter_map (fun (k, v) ->
+                   let ty = match v with `String t -> normalize_foreign_dtype t | _ -> None in
+                   if String.trim k <> "" then Some { sc_name = String.trim k; sc_type = ty } else None
+                 ) fields
+               in
+               if cols <> [] then Some cols else None
+           | _ -> None)
     | _ -> None
   with Yojson.Json_error _ -> None
 
@@ -489,6 +512,11 @@ let validate_col_refs ~node_name ~(file : string option) ~schema ?(rename_mappin
     end
   ) refs
 
+let schema_of_contract (c : contract) : schema =
+  List.map (fun (col : column_contract) ->
+    { sc_name = col.cc_name; sc_type = Some col.cc_type }
+  ) c.c_columns
+
 (* ---------- Main entry point ---------- *)
 
 (* Check schemas for a pipeline. Returns Schema-phase diagnostics.
@@ -610,15 +638,27 @@ let check_pipeline_schemas ?(hydrate_foreign=false) ~(file : string) (p : pipeli
       let is_foreign_runtime =
         node_runtime = "R" || node_runtime = "Python" || node_runtime = "Julia"
       in
+      let out_contract_schema =
+        match List.assoc_opt name p.p_out_contracts with
+        | Some (Some c) ->
+            let s = schema_of_contract c in
+            if s <> [] then Some s else None
+        | _ -> None
+      in
       let output_schema =
-        if inferred_schema <> [] then inferred_schema
-        else if hydrate_foreign && is_foreign_runtime then
-          match read_foreign_node_schema ~file ~node_name:name with
-          | Some foreign_cols ->
-              Hashtbl.replace broken_nodes name false;
-              foreign_cols
-          | None -> []
-        else []
+        match out_contract_schema with
+        | Some cols ->
+            Hashtbl.replace broken_nodes name false;
+            cols
+        | None ->
+            if inferred_schema <> [] then inferred_schema
+            else if hydrate_foreign && is_foreign_runtime then
+              match read_foreign_node_schema ~file ~node_name:name with
+              | Some foreign_cols ->
+                  Hashtbl.replace broken_nodes name false;
+                  foreign_cols
+              | None -> []
+            else []
       in
 
       (* Store the schema *)
@@ -740,4 +780,87 @@ let check_pipeline_schemas ?(hydrate_foreign=false) ~(file : string) (p : pipeli
     end
   ) topo_order;
 
-  !diagnostics
+  (* -------------------- Node contract checks -------------------- *)
+  let contract_diags = ref [] in
+  let add_contract_diag node msg =
+    contract_diags := (Diagnostics.{
+      diag_id = Diagnostics.gen_id ();
+      diag_error_class = Contract_mismatch;
+      diag_severity = Error;
+      diag_phase = Schema;
+      diag_node_id = Some node;
+      diag_node_lang = None;
+      diag_file = Some file;
+      diag_line = None;
+      diag_column = None;
+      diag_end_line = None;
+      diag_end_column = None;
+      diag_message = msg;
+      diag_expected = None;
+      diag_actual = None;
+      diag_caused_by = [];
+      diag_suggested_fix = Diagnostics.no_fix;
+    } : Diagnostics.diagnostic) :: !contract_diags
+  in
+  List.iter (fun (name, in_contracts) ->
+    if in_contracts <> [] then begin
+      let deps = dep_of name in
+      List.iter (fun (dep_opt, consumer) ->
+        let producer_name =
+          match dep_opt with
+          | Some d -> Some d
+          | None -> (match deps with d :: _ -> Some d | [] -> None)
+        in
+        match producer_name with
+        | None ->
+            add_contract_diag name
+              (Printf.sprintf "Node `%s` declares an in_contract but has no upstream dependency to verify it against." name)
+        | Some producer ->
+            if not (List.mem producer node_names) then
+              add_contract_diag name
+                (Printf.sprintf "Node `%s` declares an in_contract for unknown node `%s`." name producer)
+            else if not (List.mem producer deps) then
+              add_contract_diag name
+                (Printf.sprintf "Node `%s` declares an in_contract for `%s`, which is not a dependency of `%s`." name producer name)
+            else
+              match List.assoc_opt producer p.p_out_contracts with
+              | Some (Some producer_contract) ->
+                  let errors = Contract.check_entailment ~producer:producer_contract ~consumer in
+                  List.iter (fun msg ->
+                    add_contract_diag name
+                      (Printf.sprintf "Contract mismatch between `%s` and `%s`: %s" producer name msg)) errors
+              | _ ->
+                  (match Hashtbl.find_opt schemas producer with
+                   | Some inferred when inferred <> [] ->
+                       List.iter (fun (req : column_contract) ->
+                         match List.find_opt (fun sc -> sc.sc_name = req.cc_name) inferred with
+                         | None ->
+                             add_contract_diag name
+                               (Printf.sprintf "Contract mismatch between `%s` and `%s`: required column `%s` is missing from `%s`'s inferred schema (available: %s)."
+                                  producer name req.cc_name producer
+                                  (String.concat ", " (schema_names inferred)))
+                         | Some sc ->
+                             (match sc.sc_type with
+                              | Some actual_ty when not (Contract.contract_type_matches ~expected:req.cc_type ~actual:actual_ty) ->
+                                  add_contract_diag name
+                                    (Printf.sprintf "Contract mismatch between `%s` and `%s`: column `%s` infers as `%s`, consumer requires `%s`."
+                                       producer name req.cc_name actual_ty req.cc_type)
+                              | _ -> ())) consumer.c_columns
+                   | _ -> ())
+      ) in_contracts
+    end
+  ) p.p_in_contracts;
+  (* Also validate that contract invariants name real sibling nodes. *)
+  List.iter (fun (name, contract_opt) ->
+    match contract_opt with
+    | None -> ()
+    | Some c ->
+        List.iter (function
+          | InvRowCountPreserved { from_node = Some src }
+          | InvKeysSubsetOf { from_node = Some src; _ } ->
+              if not (List.mem src node_names) then
+                add_contract_diag name
+                  (Printf.sprintf "Contract invariant on node `%s` references unknown node `%s`." name src)
+          | _ -> ()) c.c_invariants
+  ) p.p_out_contracts;
+  !contract_diags @ !diagnostics

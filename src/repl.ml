@@ -282,6 +282,8 @@ let rec value_summary v =
   | Ast.VLens _ -> Ast.Utils.value_to_string v
   | Ast.VIntent { intent_fields } ->
       Printf.sprintf "Intent{%s}" (String.concat ", " (List.map fst intent_fields))
+  | Ast.VContract c -> Ast.Utils.value_to_string (Ast.VContract c)
+  | Ast.VColSpec c -> Ast.Utils.value_to_string (Ast.VColSpec c)
   | Ast.VFormula { response; predictors; _ } ->
       Printf.sprintf "%s ~ %s" (String.concat " + " response) (String.concat " + " predictors)
   | Ast.VExpr e -> "Expression(" ^ Ast.Utils.unparse_expr e ^ ")"
@@ -1469,6 +1471,8 @@ let write_vars_csv env =
                   | Ast.VRawCode _ -> "RawCode"
                   | Ast.VSymbol _ -> "Symbol"
                   | Ast.VIntent _ -> "Intent"
+                  | Ast.VContract _ -> "Contract"
+                  | Ast.VColSpec _ -> "ColSpec"
                   | _ -> "Unknown"
                 in
                 let escape s =
@@ -1973,7 +1977,346 @@ let () =
     env
   in
 
+  let cmd_verify rest =
+    let read_text path =
+      try
+        let ic = open_in path in
+        Fun.protect ~finally:(fun () -> close_in_noerr ic) (fun () ->
+          Ok (really_input_string ic (in_channel_length ic)))
+      with Sys_error msg -> Error msg
+    in
+    let write_text_file path content =
+      try
+        let oc = open_out path in
+        Fun.protect ~finally:(fun () -> close_out_noerr oc) (fun () -> output_string oc content);
+        Ok ()
+      with Sys_error msg -> Error msg
+    in
+    let read_contract path =
+      match read_text path with
+      | Error msg -> Error (Printf.sprintf "Cannot read contract `%s`: %s" path msg)
+      | Ok raw -> Contract.of_string raw
+    in
+    let artifact_sibling art_path name =
+      Filename.concat (Filename.dirname art_path) name
+    in
+    let artifact_is_existing_error art_path =
+      let class_path = artifact_sibling art_path "class" in
+      if Sys.file_exists class_path then
+        match read_text class_path with
+        | Ok raw ->
+            let cls = String.trim raw in
+            cls = "VError" || cls = "Error"
+        | Error _ -> false
+      else false
+    in
+    let write_soft_fail_verror art_path ~node ~messages =
+      let joined = String.concat "; " messages in
+      let err_json =
+        `Assoc [
+          ("type", `String "VError");
+          ("code", `String "AssertionError");
+          ("message", `String (Printf.sprintf "Contract violation on node `%s`: %s" node joined));
+          ("na_count", `Int 0);
+          ("context", `Assoc [
+            ("kind", `String "ContractError");
+            ("node_status", `String "contract_failed");
+            ("policy", `String "soft");
+            ("checks", `List (List.map (fun m -> `String m) messages));
+          ]);
+          ("location", `Null);
+        ]
+      in
+      let class_path = artifact_sibling art_path "class" in
+      match write_text_file art_path (Yojson.Safe.pretty_to_string err_json ^ "\n") with
+      | Error msg -> Error msg
+      | Ok () -> write_text_file class_path "VError"
+    in
+    let append_warnings art_path ~messages =
+      let warnings_path = artifact_sibling art_path "warnings" in
+      let existing =
+        if Sys.file_exists warnings_path then
+          match read_text warnings_path with
+          | Ok raw ->
+              (try
+                 match Yojson.Safe.from_string raw with
+                 | `List xs -> xs
+                 | _ -> []
+               with Yojson.Json_error _ -> [])
+          | Error _ -> []
+        else []
+      in
+      let added =
+        List.map (fun msg ->
+          `Assoc [
+            ("kind", `String "ContractWarning");
+            ("fn", `String "t verify");
+            ("na_count", `Int 0);
+            ("na_indices", `List []);
+            ("message", `String msg);
+          ]) messages
+      in
+      write_text_file warnings_path (Yojson.Safe.to_string (`List (existing @ added)))
+    in
+    let load_pre_evidence_inputs path =
+      match read_text path with
+      | Error _ -> None
+      | Ok raw ->
+          (try
+             match Yojson.Safe.from_string raw with
+             | `Assoc pairs ->
+                 (match List.assoc_opt "inputs" pairs with
+                  | Some (`List xs) -> Some xs
+                  | _ -> None)
+             | _ -> None
+           with Yojson.Json_error _ -> None)
+    in
+    let rec parse_opts node runtime phase pre_evidence out_contract artifact in_contracts deps format output = function
+      | [] -> Ok (node, runtime, phase, pre_evidence, out_contract, artifact, List.rev in_contracts, List.rev deps, format, output)
+      | "--node" :: v :: tl -> parse_opts (Some v) runtime phase pre_evidence out_contract artifact in_contracts deps format output tl
+      | "--runtime" :: v :: tl -> parse_opts node (Some v) phase pre_evidence out_contract artifact in_contracts deps format output tl
+      | "--phase" :: v :: tl -> parse_opts node runtime v pre_evidence out_contract artifact in_contracts deps format output tl
+      | "--pre-evidence" :: v :: tl -> parse_opts node runtime phase (Some v) out_contract artifact in_contracts deps format output tl
+      | "--out-contract" :: v :: tl -> parse_opts node runtime phase pre_evidence (Some v) artifact in_contracts deps format output tl
+      | "--artifact" :: v :: tl -> parse_opts node runtime phase pre_evidence out_contract (Some v) in_contracts deps format output tl
+      | "--in-contract" :: v :: tl ->
+          (match String.index_opt v '=' with
+           | Some i ->
+               let dep = String.sub v 0 i in
+               let path = String.sub v (i + 1) (String.length v - i - 1) in
+               parse_opts node runtime phase pre_evidence out_contract artifact ((dep, path) :: in_contracts) deps format output tl
+           | None -> Error "--in-contract expects DEP=FILE")
+      | "--dep" :: v :: tl ->
+          (match String.index_opt v '=' with
+           | Some i ->
+               let dep = String.sub v 0 i in
+               let path = String.sub v (i + 1) (String.length v - i - 1) in
+               parse_opts node runtime phase pre_evidence out_contract artifact in_contracts ((dep, path) :: deps) format output tl
+           | None -> Error "--dep expects DEP=PATH")
+      | "--format" :: v :: tl -> parse_opts node runtime phase pre_evidence out_contract artifact in_contracts deps v output tl
+      | ("--output" | "-o") :: v :: tl -> parse_opts node runtime phase pre_evidence out_contract artifact in_contracts deps format (Some v) tl
+      | (("--node" | "--runtime" | "--phase" | "--pre-evidence" | "--out-contract" | "--artifact" | "--in-contract" | "--dep" | "--format" | "--output" | "-o") as flag) :: [] ->
+          Error (Printf.sprintf "Flag `%s` requires a value." flag)
+      | arg :: _ -> Error (Printf.sprintf "Unknown argument `%s` for `t verify`." arg)
+    in
+    match parse_opts None None "all" None None None [] [] "auto" None rest with
+    | Error msg ->
+        Printf.eprintf "t verify error: %s\nUsage: t verify [--node NAME] [--runtime RT] [--phase pre|post|all] [--pre-evidence FILE] [--out-contract FILE] [--artifact PATH] [--in-contract DEP=FILE]... [--dep DEP=PATH]... [--format FMT] [--output|-o PATH]\n" msg;
+        exit 1
+    | Ok (node_opt, _runtime_opt, phase, pre_evidence_path, out_contract_path, artifact_opt, in_contract_specs, dep_specs, format, output) ->
+        let node = match node_opt with Some n -> n | None -> "node" in
+        let dep_map = dep_specs in
+        let input_results =
+          List.map (fun (dep, cpath) ->
+            match read_contract cpath with
+            | Error msg ->
+                let c = { Ast.c_name = None; c_columns = []; c_invariants = []; c_policy = Ast.PolicyStrict } in
+                let v = { Contract.ver_status = "fail"; ver_authority = "t_verified";
+                          ver_checks = [{ Contract.chk_name = "contract_load"; chk_passed = false;
+                                          chk_message = msg; chk_expected = Some "valid contract JSON";
+                                          chk_actual = Some msg }] } in
+                (dep, c, v)
+            | Ok c ->
+                if c.Ast.c_policy = Ast.PolicyAssume then
+                  (dep, c, { Contract.ver_status = "unverified"; ver_authority = "assumed"; ver_checks = [] })
+                else
+                  (match List.assoc_opt dep dep_map with
+                   | None ->
+                       let v = { Contract.ver_status = "fail"; ver_authority = "t_verified";
+                                 ver_checks = [{ Contract.chk_name = "dep_artifact"; chk_passed = false;
+                                                 chk_message = Printf.sprintf "No --dep path provided for dependency `%s`." dep;
+                                                 chk_expected = None; chk_actual = None }] } in
+                       (dep, c, v)
+                   | Some art_path ->
+                       let v = match Contract.verify_contract_against_artifact ~authority:"t_verified" c ~format ~artifact:art_path with
+                         | Ok (v, _) -> v
+                         | Error msg -> { Contract.ver_status = "fail"; ver_authority = "t_verified";
+                                          ver_checks = [{ Contract.chk_name = "verify"; chk_passed = false;
+                                                          chk_message = msg; chk_expected = None; chk_actual = None }] }
+                       in
+                       (dep, c, v)))
+          in_contract_specs
+        in
+        let out_contract_res =
+          match out_contract_path with
+          | None -> Ok None
+          | Some p ->
+              (match read_contract p with
+               | Ok c -> Ok (Some c)
+               | Error msg -> Error msg)
+        in
+        (match out_contract_res with
+         | Error msg ->
+             Printf.eprintf "t verify error: %s\n" msg;
+             exit 1
+         | Ok out_contract_opt ->
+             (* If the node itself already wrote a VError soft-fail artifact,
+                preserve it instead of replacing or failing on its JSON body. *)
+             let existing_node_error =
+               phase <> "pre" &&
+               (match artifact_opt with
+                | Some art_path -> artifact_is_existing_error art_path
+                | None -> false)
+             in
+             let out_verification =
+               if existing_node_error then None
+               else
+                 match out_contract_opt, artifact_opt with
+                 | Some c, Some art_path ->
+                     if c.Ast.c_policy = Ast.PolicyAssume then
+                       Some ({ Contract.ver_status = "unverified"; ver_authority = "assumed"; ver_checks = [] }, None)
+                     else
+                       (match Contract.verify_contract_against_artifact ~authority:"t_verified" c ~format ~artifact:art_path with
+                        | Ok (v, tbl_opt) -> Some (v, tbl_opt)
+                        | Error msg ->
+                            Some ({ Contract.ver_status = "fail"; ver_authority = "t_verified";
+                                    ver_checks = [{ Contract.chk_name = "verify"; chk_passed = false;
+                                                    chk_message = msg; chk_expected = None; chk_actual = None }] }, None))
+                 | Some c, None ->
+                     if c.Ast.c_policy = Ast.PolicyAssume then
+                       Some ({ Contract.ver_status = "unverified"; ver_authority = "assumed"; ver_checks = [] }, None)
+                     else
+                       Some ({ Contract.ver_status = "fail"; ver_authority = "t_verified";
+                               ver_checks = [{ Contract.chk_name = "artifact"; chk_passed = false;
+                                               chk_message = "No --artifact path provided for --out-contract.";
+                                               chk_expected = None; chk_actual = None }] }, None)
+                 | None, _ -> None
+             in
+             let out_table = match out_verification with Some (_, Some t) -> Some t | _ -> None in
+             let needed_dep_names =
+               match out_contract_opt with
+               | Some c when c.Ast.c_policy <> Ast.PolicyAssume && not existing_node_error ->
+                   List.fold_left (fun acc inv ->
+                     match inv with
+                     | Ast.InvRowCountPreserved { from_node = Some d }
+                     | Ast.InvKeysSubsetOf { from_node = Some d; _ } ->
+                         if List.mem d acc then acc else d :: acc
+                     | Ast.InvRowCountPreserved { from_node = None }
+                     | Ast.InvKeysSubsetOf { from_node = None; _ } ->
+                         List.fold_left (fun a (d, _) -> if List.mem d a then a else d :: a) acc dep_specs
+                   ) [] c.Ast.c_invariants
+               | _ -> []
+             in
+             let dep_tables =
+               if needed_dep_names = [] then []
+               else
+                 List.filter_map (fun (dep, path) ->
+                   if not (List.mem dep needed_dep_names) then None
+                   else
+                     match Contract.load_artifact ~format:"auto" path with
+                     | Ok tbl -> Some (dep, tbl)
+                     | Error _ -> None) dep_specs
+             in
+             let invariant_checks =
+               if existing_node_error then []
+               else
+                 match out_contract_opt, out_table with
+                 | Some c, _ when c.Ast.c_policy = Ast.PolicyAssume -> []
+                 | Some c, Some tbl -> Contract.verify_invariants ~out_table:tbl ~dep_tables c
+                 | Some c, None ->
+                     List.map (function
+                       | Ast.InvRowCountPreserved { from_node } ->
+                           { Contract.chk_name = "invariant:row_count_preserved"; chk_passed = false;
+                             chk_message = "Cannot verify invariant: output artifact is not a readable table.";
+                             chk_expected = from_node; chk_actual = None }
+                       | Ast.InvKeysSubsetOf { from_node; col } ->
+                           { Contract.chk_name = "invariant:keys_subset_of"; chk_passed = false;
+                             chk_message = Printf.sprintf "Cannot verify invariant for column `%s`: output artifact is not a readable table." col;
+                             chk_expected = from_node; chk_actual = None }) c.c_invariants
+                 | None, _ -> []
+             in
+             let out_verification_only = match out_verification with Some (v, _) -> Some v | None -> None in
+             let policy =
+               match out_contract_opt with
+               | Some c -> c.Ast.c_policy
+               | None ->
+                   (match input_results with
+                    | (_, c, _) :: _ -> c.Ast.c_policy
+                    | [] -> Ast.PolicyStrict)
+             in
+             let evidence =
+               let base =
+                 Contract.evidence_to_json ~node ~inputs:input_results
+                   ~out_contract:out_contract_opt ~out_verification:out_verification_only
+                   ~invariant_checks ~policy
+               in
+               match pre_evidence_path, input_results, base with
+               | Some pre_path, [], `Assoc pairs ->
+                   (match load_pre_evidence_inputs pre_path with
+                    | Some pre_inputs ->
+                        let merged =
+                          List.map (fun (k, v) -> if k = "inputs" then (k, `List pre_inputs) else (k, v)) pairs
+                        in
+                        `Assoc merged
+                    | None -> base)
+               | _ -> base
+             in
+             let payload = Yojson.Safe.pretty_to_string evidence ^ "\n" in
+             (match output with
+              | Some p ->
+                  (match write_text_file p payload with
+                   | Ok () -> ()
+                   | Error msg ->
+                       Printf.eprintf "t verify: cannot write evidence to `%s`: %s\n" p msg;
+                       exit 1)
+              | None -> print_string payload);
+             let failing_messages_of_policy target_policy =
+               let in_msgs =
+                 List.concat_map (fun (dep, c, v) ->
+                   if c.Ast.c_policy <> target_policy then []
+                   else
+                     List.filter_map (fun chk ->
+                       if chk.Contract.chk_passed then None
+                       else Some (Printf.sprintf "input `%s`: %s" dep chk.chk_message)) v.Contract.ver_checks
+                 ) input_results
+               in
+               let out_msgs =
+                 match out_contract_opt with
+                 | Some c when c.Ast.c_policy = target_policy ->
+                     let vm =
+                       match out_verification_only with
+                       | Some v ->
+                           List.filter_map (fun chk ->
+                             if chk.Contract.chk_passed then None
+                             else Some chk.Contract.chk_message) v.Contract.ver_checks
+                       | None -> []
+                     in
+                     let im =
+                       List.filter_map (fun chk ->
+                         if chk.Contract.chk_passed then None
+                         else Some chk.Contract.chk_message) invariant_checks
+                     in
+                     vm @ im
+                 | _ -> []
+               in
+               in_msgs @ out_msgs
+             in
+             let warn_msgs = failing_messages_of_policy Ast.PolicyWarn in
+             if warn_msgs <> [] then begin
+               List.iter (fun m -> Printf.eprintf "Contract warning on `%s`: %s\n" node m) warn_msgs;
+               (match artifact_opt with
+                | Some art_path when not existing_node_error ->
+                    (match append_warnings art_path ~messages:warn_msgs with
+                     | Ok () -> ()
+                     | Error msg -> Printf.eprintf "t verify: failed to write warnings: %s\n" msg)
+                | _ -> ())
+             end;
+             let soft_msgs = failing_messages_of_policy Ast.PolicySoft in
+             if soft_msgs <> [] then begin
+               (match artifact_opt with
+                | Some art_path when not existing_node_error ->
+                    (match write_soft_fail_verror art_path ~node ~messages:soft_msgs with
+                     | Ok () -> ()
+                     | Error msg ->
+                         Printf.eprintf "t verify: failed to write soft-fail VError artifact: %s\n" msg;
+                         exit 1)
+                | _ -> ())
+             end;
+             let strict_msgs = failing_messages_of_policy Ast.PolicyStrict in
+             if strict_msgs <> [] then exit 1 else exit 0)
+  in
   match args with
+  | _ :: "verify" :: rest -> cmd_verify rest
   | _ :: "debug" :: [] ->
       Printf.eprintf "Usage: t debug <node_name> | t debug <file.t> <node_name>\n";
       exit 1

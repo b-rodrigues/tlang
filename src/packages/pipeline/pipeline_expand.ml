@@ -291,6 +291,8 @@ let make_branch (name : string) (orig_name : string) (i : int) (value_idx : int)
     un_pattern = None;
     un_iteration = "vector";
     un_flake = None;
+    un_in_contracts = [];
+    un_out_contract = None;
   }}
 
 
@@ -669,13 +671,40 @@ let expand_pipeline_internal (p : pipeline_result) (env : value Env.t) (to_scrip
              try
                let branch_deps = make_branch_deps p.p_deps in
                let branch_explicit_deps = make_branch_explicit_deps p.p_explicit_deps in
-               Ok (branch_deps, branch_explicit_deps)
+               let rewrite_contract b c =
+                 let rename = rename_dep_for_branch b in
+                 { c with
+                   c_invariants = List.map (function
+                     | InvRowCountPreserved { from_node } ->
+                         InvRowCountPreserved { from_node = Option.map rename from_node }
+                     | InvKeysSubsetOf { from_node; col } ->
+                         InvKeysSubsetOf { from_node = Option.map rename from_node; col }) c.c_invariants }
+               in
+               let branch_in_contracts =
+                 List.filter_map (fun b ->
+                   match copy_entry b.orig_name p.p_in_contracts with
+                   | Some cs ->
+                       let rename = rename_dep_for_branch b in
+                       Some (b.branch_name,
+                         List.map (fun (dep_opt, c) ->
+                           (Option.map rename dep_opt, rewrite_contract b c)) cs)
+                   | None -> Some (b.branch_name, [])
+                 ) branches
+               in
+               let branch_out_contracts =
+                 List.filter_map (fun b ->
+                   match copy_entry b.orig_name p.p_out_contracts with
+                   | Some c_opt -> Some (b.branch_name, Option.map (rewrite_contract b) c_opt)
+                   | None -> Some (b.branch_name, None)
+                 ) branches
+               in
+               Ok (branch_deps, branch_explicit_deps, branch_in_contracts, branch_out_contracts)
              with BranchIndexError msg ->
                Error (Error.make_error RuntimeError msg)
            with
            | Error err -> err
-           | Ok (branch_deps, branch_explicit_deps) ->
-               let expanded = {
+           | Ok (branch_deps, branch_explicit_deps, branch_in_contracts, branch_out_contracts) ->
+                  let expanded = {
                  p_nodes          = List.filter (fun (n, _) -> not (is_removed n)) p.p_nodes @ branch_nodes;
                  p_exprs          = List.filter (fun (n, _) -> not (is_removed n)) p.p_exprs @ branch_exprs;
                  p_deps           = List.filter (fun (n, _) -> not (is_removed n)) p.p_deps @ branch_deps;
@@ -700,6 +729,8 @@ let expand_pipeline_internal (p : pipeline_result) (env : value Env.t) (to_scrip
                    List.map (fun b -> (b.branch_name, "vector")) branches;
                   p_flakes         = List.filter (fun (n, _) -> not (is_removed n)) p.p_flakes @
                      List.map (fun b -> (b.branch_name, None)) branches;
+                  p_in_contracts   = List.filter (fun (n, _) -> not (is_removed n)) p.p_in_contracts @ branch_in_contracts;
+                  p_out_contracts  = List.filter (fun (n, _) -> not (is_removed n)) p.p_out_contracts @ branch_out_contracts;
                   p_provenance     = List.filter (fun (n, _) -> not (is_removed n)) p.p_provenance @ make_branch_provenance;
                 } in
 

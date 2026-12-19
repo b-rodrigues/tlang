@@ -210,6 +210,7 @@ node's output in the Nix store. You can inspect the artifact directly or pass it
 - [Factors & Categorical Data](factors.html) — to_factor creation, level ordering, and `fct_*` helpers
 - [String Manipulation](string_manipulation.html) — naming rules, examples, and exceptions for text helpers
 - [Pipeline Tutorial](pipeline_tutorial.html) — step-by-step guide to T's pipeline model
+- [Node-Level Contracts and Verification](node-contracts.html) — declarative data contracts, static entailment checks, build-time verification, and evidence
 - [The Pipe Operator](pipes.html) — `|>` forwarding semantics and short-circuiting
 - [Serializers in T](serializers.html) — first-class `^serializer` system for data interchange and materialization
 - [Agent Pairing Tutorial](agent-pairing-tutorial.html) — building a T pipeline interactively with an AI agent

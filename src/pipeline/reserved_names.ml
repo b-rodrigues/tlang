@@ -36,6 +36,7 @@ let builtin_functions =
     "case_when"; "cat"; "cbind"; "ceiling"; "ceiling_date"; "chain";
     "char_at"; "check"; "clean_colnames"; "coalesce"; "coef"; "collect_exceptions"; "col_lens";
     "colnames"; "compare"; "compare_native_vs_pmml_scores"; "complete"; "compose"; "conf_int";
+    "contract_check"; "contract_to_json";
     "contains"; "cor"; "cos"; "cosh"; "count"; "cov";
     "cross_join"; "crossing"; "cross_pattern"; "cumall"; "cumany"; "cume_dist"; "cummax";
     "cummean"; "cummin"; "cumsum"; "cut"; "cv"; "day";

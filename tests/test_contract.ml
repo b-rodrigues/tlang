@@ -1,0 +1,469 @@
+(* tests/test_contract.ml *)
+(* Node-level contracts: T values, canonical JSON, static entailment,
+   artifact verification, and Nix-emitted verification steps. *)
+
+open Ast
+
+let run_tests pass_count fail_count failures _eval_string eval_string_env test test_env test_equal =
+  Printf.printf "=== Node contracts ===\n";
+  let check name cond =
+    if cond then begin
+      incr pass_count;
+      Printf.printf "  SUCCESS %s\n" name
+    end else begin
+      incr fail_count;
+      let msg = Printf.sprintf "  FAILURE %s\n" name in
+      failures := msg :: !failures;
+      Printf.printf "%s" msg
+    end
+  in
+
+  (* ---- T-level contract/col construction ---- *)
+  let env = Packages.init_env () in
+  let eval_v expr = fst (eval_string_env expr env) in
+  let has_sub s sub =
+    let n = String.length sub in
+    let rec loop i =
+      if i + n > String.length s then false
+      else if String.sub s i n = sub then true
+      else loop (i + 1)
+    in
+    loop 0
+  in
+  let check_t name expr pred =
+    match eval_v expr with
+    | v -> check name (pred v)
+    | exception e -> check (name ^ " (exception " ^ Printexc.to_string e ^ ")") false
+  in
+  check_t "col normalizes integer to int"
+    {|contract_to_json(contract(columns = [a: col("integer", na_allowed = false, min = 0)]))|}
+    (function VString s -> has_sub s "\"type\":\"int\"" | _ -> false);
+  check_t "col normalizes float to double"
+    {|contract_to_json(contract(columns = [a: col("float")]))|}
+    (function VString s -> has_sub s "\"type\":\"double\"" | _ -> false);
+  check_t "contract serializes in_set"
+    {|contract_to_json(contract(columns = [g: col("string", in_set = ["low", "high"])]))|}
+    (function VString s -> has_sub s "\"in_set\":[\"low\",\"high\"]" | _ -> false);
+  check_t "contract serializes row_count_preserved invariant"
+    {|contract_to_json(contract(invariants = [row_count_preserved(from = raw)]))|}
+    (function VString s -> has_sub s "\"kind\":\"row_count_preserved\",\"from\":\"raw\"" | _ -> false);
+  check_t "contract serializes keys_subset_of invariant"
+    {|contract_to_json(contract(invariants = [keys_subset_of(from = raw, col = "id")]))|}
+    (function VString s -> has_sub s "\"kind\":\"keys_subset_of\",\"from\":\"raw\",\"col\":\"id\"" | _ -> false);
+  check_t "contract policy serialized"
+    {|contract_to_json(contract(policy = "soft"))|}
+    (function VString s -> has_sub s "\"policy\":\"soft\"" | _ -> false);
+  test_env env "unknown column type fails explicitly"
+    {|col("widget")|}
+    "Unknown contract column type";
+  test_env env "unknown contract policy fails explicitly"
+    {|contract(policy = "loose")|}
+    "Unknown contract policy";
+  test_env env "duplicate column fails explicitly"
+    {|contract(columns = [a: col("int"), a: col("int")])|}
+    "more than once";
+  test_env env "col rejects min > max"
+    {|col("int", min = 5, max = 1)|}
+    "requires min <= max";
+  check_t "contract_check reports pass on valid frame"
+    {|get(contract_check(to_dataframe([a: [1, 2, 3]]), contract(columns = [a: col("int", na_allowed = false, min = 0)])), "status")|}
+    (function VString "pass" -> true | _ -> false);
+  check_t "contract_check reports fail on NA violation"
+    {|get(contract_check(to_dataframe([a: [1, NA, 3]]), contract(columns = [a: col("int", na_allowed = false)])), "status")|}
+    (function VString "fail" -> true | _ -> false);
+
+  (* ---- JSON roundtrip ---- *)
+  let c : contract = {
+    c_name = Some "clean";
+    c_columns = [
+      { cc_name = "age"; cc_type = "int"; cc_na_allowed = false;
+        cc_min = Some 0.0; cc_max = Some 120.0; cc_in_set = None; cc_unique = true };
+      { cc_name = "grp"; cc_type = "string"; cc_na_allowed = false;
+        cc_min = None; cc_max = None; cc_in_set = Some ["low"; "high"]; cc_unique = false };
+    ];
+    c_invariants = [ InvRowCountPreserved { from_node = Some "raw" } ];
+    c_policy = PolicyStrict;
+  } in
+  let json = Contract.to_string c in
+  check "canonical JSON is deterministic"
+    (json = Contract.to_string c);
+  (match Contract.of_string json with
+   | Error e ->
+       incr fail_count;
+       failures := ("  FAILURE contract JSON roundtrip: " ^ e) :: !failures;
+       Printf.printf "  FAILURE contract JSON roundtrip: %s\n" e
+   | Ok c2 ->
+       check "JSON roundtrip preserves contract" (c2 = c));
+
+  (* ---- Static entailment ---- *)
+  let producer_nullable : contract = {
+    c_name = None;
+    c_columns = [
+      { cc_name = "age"; cc_type = "double"; cc_na_allowed = true;
+        cc_min = None; cc_max = None; cc_in_set = None; cc_unique = false };
+    ];
+    c_invariants = []; c_policy = PolicyStrict;
+  } in
+  let consumer_strict : contract = {
+    c_name = None;
+    c_columns = [
+      { cc_name = "age"; cc_type = "int"; cc_na_allowed = false;
+        cc_min = Some 0.0; cc_max = None; cc_in_set = None; cc_unique = false };
+    ];
+    c_invariants = []; c_policy = PolicyStrict;
+  } in
+  let errors = Contract.check_entailment ~producer:producer_nullable ~consumer:consumer_strict in
+  check "entailment catches nullable-to-non-nullable" (List.length errors = 3);
+  check "entailment passes compatible contracts"
+    (Contract.check_entailment ~producer:consumer_strict ~consumer:consumer_strict = []);
+  let missing_col : contract = {
+    consumer_strict with c_columns = [
+      { cc_name = "income"; cc_type = "double"; cc_na_allowed = true;
+        cc_min = None; cc_max = None; cc_in_set = None; cc_unique = false };
+    ];
+  } in
+  check "entailment catches missing required column"
+    (List.length (Contract.check_entailment ~producer:producer_nullable ~consumer:missing_col) = 1);
+
+  (* ---- Artifact verification ---- *)
+  let tbl_ok = Arrow_table.create [
+    ("id", Arrow_table.IntColumn [| Some 1; Some 2 |]);
+    ("grp", Arrow_table.StringColumn [| Some "low"; Some "high" |]);
+  ] 2 in
+  let good_contract : contract = {
+    c_name = None;
+    c_columns = [
+      { cc_name = "id"; cc_type = "int"; cc_na_allowed = false;
+        cc_min = Some 1.0; cc_max = Some 2.0; cc_in_set = None; cc_unique = true };
+      { cc_name = "grp"; cc_type = "string"; cc_na_allowed = false;
+        cc_min = None; cc_max = None; cc_in_set = Some ["low"; "high"]; cc_unique = false };
+    ];
+    c_invariants = []; c_policy = PolicyStrict;
+  } in
+  let v_ok = Contract.verify_table ~authority:"t_verified" good_contract tbl_ok in
+  check "verify_table passes valid table" (v_ok.ver_status = "pass");
+  let tbl_bad = Arrow_table.create [
+    ("id", Arrow_table.IntColumn [| Some 1; None |]);
+    ("grp", Arrow_table.StringColumn [| Some "low"; Some "other" |]);
+  ] 2 in
+  let v_bad = Contract.verify_table ~authority:"t_verified" good_contract tbl_bad in
+  check "verify_table fails NA violation" (v_bad.ver_status = "fail");
+  let v_assume =
+    Contract.verify_table ~authority:"t_verified" { good_contract with c_policy = PolicyAssume } tbl_bad
+  in
+  check "assume policy is unverified" (v_assume.ver_status = "unverified" && v_assume.ver_authority = "assumed");
+
+  (* ---- Nix emission includes verification + sidecars ---- *)
+  let mk_e s = Ast.mk_expr (Ast.Value (Ast.VString s)) in
+  let node_expr = Ast.mk_expr (Ast.RawCode { raw_text = "x = 1"; raw_identifiers = [] }) in
+  let emitted =
+    Nix_emit_node.emit_node ("raw", node_expr) [] ["raw"] []
+      "T" (mk_e "default") (mk_e "default") [] [] [] [] false None None []
+      [] (Some good_contract) ~flake_env_name:None
+  in
+  check "nix emission writes contract.json sidecar"
+    (String.length emitted > 0
+     && has_sub emitted "contract.json");
+  check "nix emission invokes t verify"
+    (has_sub emitted "t verify");
+  check "nix emission writes evidence.json"
+    (has_sub emitted "evidence.json");
+  check "nix emission embeds point-free canonical contract"
+    (has_sub emitted "\"columns\"");
+
+  (* ---- Regression: in_set entailment direction (producer subset of consumer) ---- *)
+  let make_set_contract s = {
+    c_name = None;
+    c_columns = [
+      { cc_name = "grp"; cc_type = "string"; cc_na_allowed = false;
+        cc_min = None; cc_max = None; cc_in_set = Some s; cc_unique = false };
+    ];
+    c_invariants = []; c_policy = PolicyStrict;
+  } in
+  check "in_set entailment allows narrower producer"
+    (Contract.check_entailment
+       ~producer:(make_set_contract ["low"])
+       ~consumer:(make_set_contract ["low"; "high"]) = []);
+  check "in_set entailment rejects wider producer"
+    (List.length (Contract.check_entailment
+       ~producer:(make_set_contract ["low"; "high"; "extra"])
+       ~consumer:(make_set_contract ["low"; "high"])) = 1);
+
+  (* ---- Regression: NaN bounds, non-numeric bounds, na_allowed message ---- *)
+  let tbl_nan = Arrow_table.create [
+    ("x", Arrow_table.FloatColumn [| Some 1.0; Some Float.nan |]);
+  ] 2 in
+  let c_bounds : contract = {
+    c_name = None;
+    c_columns = [
+      { cc_name = "x"; cc_type = "double"; cc_na_allowed = false;
+        cc_min = Some 0.0; cc_max = Some 10.0; cc_in_set = None; cc_unique = false };
+    ];
+    c_invariants = []; c_policy = PolicyStrict;
+  } in
+  let v_nan = Contract.verify_table ~authority:"t_verified" c_bounds tbl_nan in
+  check "verify_table rejects NaN against numeric bounds" (v_nan.ver_status = "fail");
+  let v_na_pass = Contract.verify_table ~authority:"t_verified" good_contract tbl_ok in
+  check "passing na_allowed=false uses success wording"
+    (List.exists (fun chk ->
+       chk.Contract.chk_name = "column:id:na_allowed"
+       && chk.chk_passed
+       && has_sub chk.chk_message "has no NA values") v_na_pass.ver_checks);
+  test_env env "col rejects bounds on string type"
+    {|col("string", min = 0)|}
+    "only supports `min`/`max` bounds on numeric types";
+  check "col rejects NaN bound"
+    (match T_contract.make_col_contract [(None, VString "double"); (Some "min", VFloat Float.nan)] with
+     | VError e -> has_sub e.message "finite number"
+     | _ -> false);
+  check_t "contract_check returns structured checks list"
+    {|type(get(contract_check(to_dataframe([a: [1, 2]]), contract(columns = [a: col("int")])), "checks"))|}
+    (function VString "List" -> true | _ -> false);
+
+  (* ---- Regression: policy variable lookup, VError propagation, shadowing ---- *)
+  check_t "contract policy accepts variable binding"
+    {|my_pol = "warn"; contract_to_json(contract(policy = my_pol))|}
+    (function VString s -> has_sub s "\"policy\":\"warn\"" | _ -> false);
+  test_env env "contract propagates inner col error"
+    {|contract(columns = [a: col("widget")])|}
+    "Unknown contract column type";
+  check_t "user-defined function named col is not shadowed"
+    {|col = \(x) x + 10; col(5)|}
+    (function VInt 15 -> true | _ -> false);
+  check_t "user-defined function named contract is not shadowed"
+    {|contract = \(x) x * 3; contract(4)|}
+    (function VInt 12 -> true | _ -> false);
+
+  (* ---- Regression: detect_format rejects binary/gzip RDS, JSON keeps int ---- *)
+  let tmp_dir = Filename.temp_file "t_contract_test_" "" in
+  Sys.remove tmp_dir;
+  Unix.mkdir tmp_dir 0o700;
+  let write_tmp name content =
+    let p = Filename.concat tmp_dir name in
+    let oc = open_out_bin p in
+    output_string oc content;
+    close_out oc;
+    p
+  in
+  let rds_path = write_tmp "model.rds" "\x1f\x8b\x08\x00\x00\x00\x00\x00" in
+  check "detect_format rejects gzip/RDS binary"
+    (match Contract.detect_format rds_path with Error msg -> has_sub msg "gzip" | Ok _ -> false);
+  let marshal_path = write_tmp "val.tobj" "TLANG_SERIALIZED:0.53.2\n" in
+  check "detect_format rejects T binary serializer"
+    (match Contract.detect_format marshal_path with Error msg -> has_sub msg "default binary" | Ok _ -> false);
+  let bin_path = write_tmp "blob.bin" "\x01\x02\x00\x03\x04\x05" in
+  check "detect_format rejects unknown binary instead of assuming csv"
+    (match Contract.detect_format bin_path with Error _ -> true | Ok _ -> false);
+  let json_int_path = write_tmp "ints.json" {|[{"a": 1, "b": 1.5}, {"a": 2, "b": 2.5}]|} in
+  let c_json_types : contract = {
+    c_name = None;
+    c_columns = [
+      { cc_name = "a"; cc_type = "int"; cc_na_allowed = false;
+        cc_min = None; cc_max = None; cc_in_set = None; cc_unique = true };
+      { cc_name = "b"; cc_type = "double"; cc_na_allowed = false;
+        cc_min = None; cc_max = None; cc_in_set = None; cc_unique = false };
+    ];
+    c_invariants = []; c_policy = PolicyStrict;
+  } in
+  check "load_json_table preserves int vs double"
+    (match Contract.verify_contract_against_artifact ~authority:"t_verified" c_json_types ~format:"auto" ~artifact:json_int_path with
+     | Ok (v, _) -> v.ver_status = "pass"
+     | Error _ -> false);
+  (* Cleanup temp files *)
+  List.iter (fun f -> try Sys.remove (Filename.concat tmp_dir f) with _ -> ())
+    (Array.to_list (Sys.readdir tmp_dir));
+  (try Unix.rmdir tmp_dir with _ -> ());
+
+  (* ---- Regression: Julia syntax + lowercase, Python date32, Nix escaping,
+          invariant --dep, flake replace_var, ordering, no double input verify ---- *)
+  let emitted_jl =
+    Nix_emit_node.emit_node ("j", node_expr) [] ["j"] []
+      "Julia" (mk_e "^csv") (mk_e "^csv") [] [] [] [] false None None []
+      [] None ~flake_env_name:None
+  in
+  check "julia jl_save_meta uses valid function syntax and lowercase checks"
+    (has_sub emitted_jl "function norm_dt(T)"
+     && has_sub emitted_jl "occursin(\"datetime\", s)"
+     && not (has_sub emitted_jl "occursin(\"Date\", s)")
+     && not (has_sub emitted_jl "norm_dt = function"));
+  let emitted_py =
+    Nix_emit_node.emit_node ("p", node_expr) [] ["p"] []
+      "Python" (mk_e "^csv") (mk_e "^csv") [] [] [] [] false None None []
+      [] None ~flake_env_name:None
+  in
+  check "python _tlang_norm_dtype maps date32/date64 to date not datetime"
+    (has_sub emitted_py "def _tlang_norm_dtype"
+     && not (has_sub emitted_py "if \"datetime\" in t or \"timestamp\" in t or \"date32\" in t or \"date64\" in t:"));
+  let inv_only_contract : contract = {
+    c_name = Some "pkgs";
+    c_columns = [
+      { cc_name = "pkgs"; cc_type = "string"; cc_na_allowed = false;
+        cc_min = None; cc_max = None; cc_in_set = Some ["${evil}"; "a''b"]; cc_unique = false };
+    ];
+    c_invariants = [ InvRowCountPreserved { from_node = Some "raw" } ];
+    c_policy = PolicyStrict;
+  } in
+  let emitted_inv =
+    Nix_emit_node.emit_node ("clean", node_expr) ["raw"] ["raw"; "clean"] []
+      "R" (mk_e "^csv") (mk_e "^csv") [] [] [] [] false None None []
+      [] (Some inv_only_contract) ~flake_env_name:(Some "env_custom")
+  in
+  check "nix emission passes --dep for invariant-only out_contract"
+    (has_sub emitted_inv "--dep 'raw='\"$T_INPUT_raw\"");
+  check "nix emission escapes ${ in contract JSON"
+    (has_sub emitted_inv "${\"$\"}{evil}");
+  check "nix emission does not rewrite contract JSON under custom flake"
+    (not (has_sub emitted_inv "\"name\":\"env_custom.pkgs\"")
+     && has_sub emitted_inv "\"name\":\"pkgs\"");
+  let emitted_both =
+    Nix_emit_node.emit_node ("clean", node_expr) ["raw"] ["raw"; "clean"] []
+      "R" (mk_e "^csv") (mk_e "^csv") [] [] [] [] false None None []
+      [(Some "raw", good_contract)] (Some inv_only_contract) ~flake_env_name:None
+  in
+  let idx_of s sub =
+    let n = String.length sub in
+    let rec loop i =
+      if i + n > String.length s then -1
+      else if String.sub s i n = sub then i
+      else loop (i + 1)
+    in
+    loop 0
+  in
+  check "contract pre block runs after chmod and exports"
+    (let chmod_i = idx_of emitted_both "chmod -R u+w ." in
+     let exp_i = idx_of emitted_both "export T_INPUT_raw=" in
+     let pre_i = idx_of emitted_both "--phase pre" in
+     chmod_i >= 0 && exp_i > chmod_i && pre_i > exp_i);
+  check "contract post block uses --pre-evidence and skips --in-contract"
+    (let post_i = idx_of emitted_both "--phase post" in
+     post_i >= 0 &&
+     let post_tail = String.sub emitted_both post_i (String.length emitted_both - post_i) in
+     has_sub post_tail "--pre-evidence" && not (has_sub post_tail "--in-contract"));
+
+  (* ---- Regression: schema_of_meta_json supports object and array dtypes + date/datetime ---- *)
+  let meta_r = {|{"columns":["a","d","ts"],"dtypes":{"a":"int","d":"date","ts":"datetime"}}|} in
+  check "schema_of_meta_json parses R object dtypes with date/datetime"
+    (match Schema_check.schema_of_meta_json meta_r with
+     | Some cols ->
+         List.length cols = 3
+         && Schema_check.schema_find_type "a" cols = Some "int"
+         && Schema_check.schema_find_type "d" cols = Some "date"
+         && Schema_check.schema_find_type "ts" cols = Some "datetime"
+     | None -> false);
+  let meta_py = {|{"columns":["a","b","d"],"dtypes":["int","double","date"]}|} in
+  check "schema_of_meta_json parses Python/Julia array dtypes"
+    (match Schema_check.schema_of_meta_json meta_py with
+     | Some cols ->
+         List.length cols = 3
+         && Schema_check.schema_find_type "a" cols = Some "int"
+         && Schema_check.schema_find_type "b" cols = Some "double"
+         && Schema_check.schema_find_type "d" cols = Some "date"
+     | None -> false);
+
+  (* ---- Regression: schema_check checks Contract_mismatch, typo in_contract, and out_contract propagation ---- *)
+  let raw_node_expr = Ast.mk_expr (Ast.RawCode { raw_text = "x = 1"; raw_identifiers = [] }) in
+  let make_test_pipeline p_exprs p_deps p_runtimes p_in_contracts p_out_contracts : pipeline_result = {
+    p_nodes = []; p_exprs; p_deps; p_imports = []; p_runtimes;
+    p_serializers = []; p_deserializers = []; p_env_vars = []; p_args = [];
+    p_shells = []; p_shell_args = []; p_functions = []; p_includes = [];
+    p_noops = []; p_scripts = []; p_explicit_deps = [];
+    p_node_diagnostics = []; p_has_patterns = false; p_patterns = [];
+    p_iterations = []; p_flakes = []; p_in_contracts; p_out_contracts;
+    p_provenance = [];
+  } in
+  let p_mismatch = make_test_pipeline
+    [("raw", raw_node_expr); ("model", raw_node_expr)]
+    [("raw", []); ("model", ["raw"])]
+    [("raw", "R"); ("model", "Python")]
+    [("raw", []); ("model", [(Some "raw", make_set_contract ["low"])])]
+    [("raw", Some (make_set_contract ["low"; "high"])); ("model", None)]
+  in
+  let diags_mismatch = Schema_check.check_pipeline_schemas ~file:"test.t" p_mismatch in
+  check "schema_check reports Contract_mismatch for incompatible in_set"
+    (List.exists (fun (d : Diagnostics.diagnostic) ->
+       d.diag_error_class = Diagnostics.Contract_mismatch) diags_mismatch);
+  let p_typo = make_test_pipeline
+    [("raw", raw_node_expr); ("model", raw_node_expr)]
+    [("raw", []); ("model", ["raw"])]
+    [("raw", "R"); ("model", "Python")]
+    [("raw", []); ("model", [(Some "raw_typo", make_set_contract ["low"])])]
+    [("raw", None); ("model", None)]
+  in
+  let diags_typo = Schema_check.check_pipeline_schemas ~file:"test.t" p_typo in
+  check "schema_check flags unknown dep in in_contract"
+    (List.exists (fun (d : Diagnostics.diagnostic) ->
+       d.diag_error_class = Diagnostics.Contract_mismatch
+       && has_sub d.diag_message "unknown node") diags_typo);
+
+  (* ---- Regression: DAG ops (rename_node, swap, rewire) preserve/rewire contracts ---- *)
+  check_t "rename_node rewrites dep references in in_contracts and invariants"
+    {|
+      c = contract(columns = [a: col("int")], invariants = [row_count_preserved(from = raw)])
+      p = pipeline {
+        raw = rn(command = <{ data.frame(a = 1L) }>, serializer = ^csv, out_contract = c)
+        mid = pyn(command = <{ df }>, deps = [raw], serializer = ^csv, deserializer = ^csv, in_contract = [raw: c], out_contract = c)
+      }
+      p2 = rename_node(p, "raw", "src")
+      type(p2)
+    |}
+    (function VString "Pipeline" -> true | _ -> false);
+  let p_renamed =
+    match eval_v {|
+      c = contract(columns = [a: col("int")], invariants = [row_count_preserved(from = raw)])
+      p = pipeline {
+        raw = rn(command = <{ data.frame(a = 1L) }>, serializer = ^csv, out_contract = c)
+        mid = pyn(command = <{ df }>, deps = [raw], serializer = ^csv, deserializer = ^csv, in_contract = [raw: c], out_contract = c)
+      }
+      rename_node(p, "raw", "src")
+    |} with VPipeline p -> Some p | _ -> None
+  in
+  check "rename_node updates contract references to new node name"
+    (match p_renamed with
+     | None -> false
+     | Some p ->
+         (match List.assoc_opt "mid" p.p_in_contracts, List.assoc_opt "mid" p.p_out_contracts with
+          | Some [(Some "src", c_in)], Some (Some c_out) ->
+              List.exists (function InvRowCountPreserved { from_node = Some "src" } -> true | _ -> false) c_in.c_invariants
+              && List.exists (function InvRowCountPreserved { from_node = Some "src" } -> true | _ -> false) c_out.c_invariants
+          | _ -> false));
+  let p_swapped =
+    match eval_v {|
+      c_new = contract(columns = [z: col("string")])
+      p = pipeline {
+        raw = rn(command = <{ data.frame(a = 1L) }>, serializer = ^csv, out_contract = contract(columns = [a: col("int")]))
+      }
+      swap(p, "raw", rn(command = <{ data.frame(z = "hi") }>, serializer = ^csv, out_contract = c_new))
+    |} with VPipeline p -> Some p | _ -> None
+  in
+  check "swap replaces node out_contract"
+    (match p_swapped with
+     | Some p ->
+         (match List.assoc_opt "raw" p.p_out_contracts with
+          | Some (Some c) -> List.exists (fun col -> col.cc_name = "z") c.c_columns
+          | _ -> false)
+     | None -> false);
+  let p_rewired =
+    match eval_v {|
+      c = contract(columns = [a: col("int")], invariants = [row_count_preserved(from = raw1)])
+      p = pipeline {
+        raw1 = rn(command = <{ data.frame(a = 1L) }>, serializer = ^csv)
+        raw2 = rn(command = <{ data.frame(a = 2L) }>, serializer = ^csv)
+        mid = pyn(command = <{ df }>, deps = [raw1], serializer = ^csv, deserializer = ^csv, in_contract = [raw1: c], out_contract = c)
+      }
+      rewire(p, "mid", replace = [raw1: "raw2"])
+    |} with VPipeline p -> Some p | _ -> None
+  in
+  check "rewire updates contract dep references"
+    (match p_rewired with
+     | Some p ->
+         (match List.assoc_opt "mid" p.p_in_contracts, List.assoc_opt "mid" p.p_out_contracts with
+          | Some [(Some "raw2", _)], Some (Some c_out) ->
+              List.exists (function InvRowCountPreserved { from_node = Some "raw2" } -> true | _ -> false) c_out.c_invariants
+          | _ -> false)
+     | None -> false);
+
+  (* Test helpers supplied by test_runner are intentionally exercised through env. *)
+  let _ = eval_string_env in
+  let _ = test in
+  let _ = test_equal in
+  ()

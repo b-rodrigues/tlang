@@ -1,5 +1,25 @@
 # Changelog
 
+## [Unreleased]
+
+### New features
+
+- **Node-level contracts and verification (`contract`, `col`, `contract_to_json`, `contract_check`, `t verify`)**:
+  - **First-class contracts**: Declare column guarantees (`type`, `na_allowed`, `unique`, numeric `min`/`max`, `in_set`) and relational invariants (`row_count_preserved`, `keys_subset_of`) with `contract(...)` and `col(...)`, and attach them to `node`, `rn`, `pyn`, `jln`, `qn`, and `shn` via `out_contract` and `in_contract`. Types normalize to `"int"`, `"double"`, `"string"`, `"bool"`, `"date"`, and `"datetime"`.
+  - **Static compatibility checks (`t check --schema`)**: Checks producer/consumer contract entailment across the DAG (`contract_mismatch` diagnostics in the `schema` phase) before any Nix build, validates `in_contract` and invariant node references, propagates `out_contract` schemas to downstream nodes, and checks `in_contract` requirements against inferred producer schemas when no `out_contract` is set.
+  - **T-owned artifact verification (`t verify`)**: Verifies Arrow IPC/Feather, Parquet, CSV, and JSON artifacts directly inside Nix node derivations using `tBin` (no extra R, Python, or Julia dependencies required), writing `$out/contract.json` and `$out/evidence.json` sidecars. Supports `--phase pre|post|all`, `--pre-evidence` merging to avoid double-checking inputs, and explicit rejection of unsupported binary formats (gzip/RDS, Python pickle, T default binary serialization, unknown binaries).
+  - **Enforcement policies**: Supports `"strict"` (default; fails the Nix derivation), `"soft"` (writes a `VError` JSON artifact with `code = "AssertionError"` and `context.kind = "ContractError"`, skipping the node body on pre-step failure), `"warn"` (logs warnings, appends `ContractWarning` entries to `$out/warnings`, records `"status": "fail"` with `"policy": "warn"` in evidence, and continues), and `"assume"` (skips runtime checks and invariants, recording `"status": "unverified"` and `"authority": "assumed"`).
+  - **Introspection and provenance**: `explain(p.node)` exposes `contract_evidence` as structured T data (`NA` when absent). `contract_check(df, contract)` runs the same verifier in the REPL and returns structured check dicts. `t provenance` / `t_provenance()` embeds per-node contract evidence in JSON (`contract_evidence`), RO-Crate (`contractEvidence`), and CycloneDX SBOM (`tlang:contract_evidence`) manifests when `include_meta = true`.
+  - **Pipeline algebra support**: `rename_node`, `swap`, `rewire`, `pipeline_of`, `chain`, `parallel`, `union`, `difference`, `intersect`, `patch`, `filter_node`, `select_node`, `arrange_node`, and dynamic branching (`expand_pipeline`) preserve and rewrite contract references.
+  - **Unified foreign DataFrame metadata**: `r_save_meta`, `py_save_meta`, and `jl_save_meta` now emit `columns`, `dtypes`, and `na_counts` alongside `features` for compatibility. `t check --schema --hydrate-foreign` reads `columns` or `features` and parses `dtypes` as either an R object map or a Python/Julia array.
+  - **Documentation**: Added [Node-Level Contracts and Verification](node-contracts.md) and updated [node-contracts-design.md](node-contracts-design.md), [api-reference.md](api-reference.md), [index.md](index.md), `README.md`, and `summary.md`.
+
+### Fixes
+
+- **Contract checking accuracy**: Enforced `producer ⊆ consumer` for `in_set` entailment, preserved JSON integers as `int` rather than coercing to `double`, rejected `NaN` values and non-finite/non-numeric `min`/`max` bounds, preserved existing node `VError` artifacts during post-step verification, and stopped user bindings named `col`/`contract` from being shadowed by the special forms.
+- **Nix and foreign metadata hygiene**: Escaped embedded contract JSON for Nix indented strings (`${...}` and `'`), kept custom-flake variable rewriting out of contract JSON, ran the pre-verification step after `chmod` and dependency exports, passed `--dep` for invariant-only `out_contract`s, fixed Julia `jl_save_meta` dtype helper syntax and case-insensitive matching, and mapped PyArrow `date32`/`date64` to `"date"`.
+- **Cache invalidation notice**: Updating `r_save_meta`, `py_save_meta`, and `jl_save_meta` changes the derivation hash of existing R, Python, and Julia pipeline nodes, so cached foreign node builds will rebuild once on upgrade.
+
 ## [0.57.0] - 2026-12-04
 
 ### New features

@@ -25,6 +25,7 @@ type error_class =
   | Missing_artifact
   | Generic_error
   | Schema_mismatch
+  | Contract_mismatch
   | Missing_tproject
   | Missing_package
   | Missing_from_lockfile
@@ -54,6 +55,7 @@ let error_class_to_string = function
   | Missing_artifact -> "missing_artifact"
   | Generic_error -> "generic_error"
   | Schema_mismatch -> "schema_mismatch"
+  | Contract_mismatch -> "contract_mismatch"
   | Missing_tproject -> "missing_tproject"
   | Missing_package -> "missing_package"
   | Missing_from_lockfile -> "missing_from_lockfile"
@@ -83,6 +85,7 @@ let error_class_of_string = function
   | "missing_artifact" | "MissingArtifactError" -> Missing_artifact
   | "generic_error" | "GenericError" -> Generic_error
   | "schema_mismatch" -> Schema_mismatch
+  | "contract_mismatch" | "ContractMismatch" -> Contract_mismatch
   | "missing_tproject" -> Missing_tproject
   | "missing_package" -> Missing_package
   | "missing_from_lockfile" -> Missing_from_lockfile

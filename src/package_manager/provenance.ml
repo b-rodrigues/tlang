@@ -27,6 +27,7 @@ type node_record = {
   nr_script_hash : string option;
   nr_duration : float option;
   nr_foreign_meta : Yojson.Safe.t option;
+  nr_contract_evidence : Yojson.Safe.t option;
 }
 
 type intent_record = {
@@ -236,6 +237,13 @@ let read_latest_nodes ~include_meta dir warnings : string option * node_record l
               | Some p -> Artifact_meta.read_meta_json_of_artifact p
               | None -> None
           in
+          let contract_evidence =
+            if not include_meta then None
+            else
+              match path with
+              | Some p -> Artifact_meta.read_evidence_json_of_artifact p
+              | None -> None
+          in
           let duration =
             match List.assoc_opt "duration" n with
             | Some v -> Artifact_meta.json_to_float v
@@ -252,6 +260,7 @@ let read_latest_nodes ~include_meta dir warnings : string option * node_record l
             nr_script_hash = Artifact_meta.assoc_str "script_hash" n;
             nr_duration = duration;
             nr_foreign_meta = foreign_meta;
+            nr_contract_evidence = contract_evidence;
           }
         ) raw_nodes
       in
@@ -353,7 +362,12 @@ let to_native_json ~project ~flake_inputs ~build_log ~nodes ~intents ~warnings :
         | Some m -> base @ [("foreign_meta", m)]
         | None -> base
       in
-      `Assoc with_meta
+      let with_evidence =
+        match nr.nr_contract_evidence with
+        | Some e -> with_meta @ [("contract_evidence", e)]
+        | None -> with_meta
+      in
+      `Assoc with_evidence
     ) nodes
   in
   let intents_json =
@@ -463,6 +477,10 @@ let to_ro_crate_json ~project ~flake_inputs ~build_log ~nodes ~intents : Yojson.
            (* Stringify foreignMeta so JSON-LD processors do not drop unknown keys. *)
            props := !props @ [`Assoc [("@type", `String "PropertyValue"); ("name", `String "foreignMeta"); ("value", `String (Yojson.Safe.to_string m))]]
        | None -> ());
+      (match nr.nr_contract_evidence with
+       | Some e ->
+           props := !props @ [`Assoc [("@type", `String "PropertyValue"); ("name", `String "contractEvidence"); ("value", `String (Yojson.Safe.to_string e))]]
+       | None -> ());
       `Assoc [
         ("@id", `String ("#node-" ^ nr.nr_name));
         ("@type", `String "CreateAction");
@@ -548,13 +566,24 @@ let to_sbom_json ~project ~flake_inputs ~nodes : Yojson.Safe.t =
   let node_components =
     List.filter_map (fun nr ->
       let bom_ref = "node:" ^ nr.nr_name in
+      let evidence_prop =
+        match nr.nr_contract_evidence with
+        | Some e ->
+            [("properties", `List [
+               `Assoc [
+                 ("name", `String "tlang:contract_evidence");
+                 ("value", `String (Yojson.Safe.to_string e));
+               ]
+             ])]
+        | None -> []
+      in
       add_unique bom_ref
-        (`Assoc [
+        (`Assoc ([
           ("type", `String "data");
           ("bom-ref", `String bom_ref);
           ("name", `String nr.nr_name);
           ("version", `String nr.nr_status);
-        ])
+        ] @ evidence_prop))
     ) nodes
   in
   let node_deps =

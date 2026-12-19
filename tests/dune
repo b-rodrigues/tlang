@@ -65,6 +65,7 @@
       test_model_accessors test_drop_na_and_factors test_chrono_components
       test_factor_grouping
      test_trig_hyperbolic test_misc_functions
+     test_contract
   )
   (libraries t_lang menhirLib otoml unix str yojson)
 )

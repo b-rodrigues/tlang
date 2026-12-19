@@ -277,6 +277,21 @@ let rec flatten_meta (v : value) : value =
            ) (@) in
             let p_iterations = merge_fields (fun flat _ ns -> List.map (fun (n, it) -> (ns n, it)) flat.p_iterations) (@) in
             let p_flakes = merge_fields (fun flat _ ns -> List.map (fun (n, f) -> (ns n, f)) flat.p_flakes) (@) in
+            let ns_contract ns c =
+              { c with
+                c_invariants = List.map (function
+                  | InvRowCountPreserved { from_node } ->
+                      InvRowCountPreserved { from_node = Option.map ns from_node }
+                  | InvKeysSubsetOf { from_node; col } ->
+                      InvKeysSubsetOf { from_node = Option.map ns from_node; col }) c.c_invariants }
+            in
+            let p_in_contracts = merge_fields (fun flat _ ns ->
+              List.map (fun (n, cs) ->
+                (ns n, List.map (fun (dep, c) -> (Option.map ns dep, ns_contract ns c)) cs)) flat.p_in_contracts
+            ) (@) in
+            let p_out_contracts = merge_fields (fun flat _ ns ->
+              List.map (fun (n, c) -> (ns n, Option.map (ns_contract ns) c)) flat.p_out_contracts
+            ) (@) in
             let p_provenance = merge_fields (fun flat _ ns ->
               List.map (fun (n, prov) -> (ns n, prov)) flat.p_provenance
             ) (@) in
@@ -303,6 +318,8 @@ let rec flatten_meta (v : value) : value =
               p_patterns;
               p_iterations;
               p_flakes;
+              p_in_contracts;
+              p_out_contracts;
               p_provenance;
              })
   | other ->
@@ -382,6 +399,8 @@ let register ~(rerun_pipeline : ?strict:bool -> ?verbose:bool -> value Env.t -> 
                  p_patterns     = merge_new p1'.p_patterns p2'.p_patterns;
                   p_iterations   = merge_new p1'.p_iterations p2'.p_iterations;
                   p_flakes       = merge_new p1'.p_flakes p2'.p_flakes;
+                  p_in_contracts = merge_new p1'.p_in_contracts p2'.p_in_contracts;
+                  p_out_contracts = merge_new p1'.p_out_contracts p2'.p_out_contracts;
                   p_provenance   = merge_new p1'.p_provenance p2'.p_provenance;
                  }
            end)
@@ -449,6 +468,8 @@ let register ~(rerun_pipeline : ?strict:bool -> ?verbose:bool -> value Env.t -> 
                 p_patterns     = merge_new p1'.p_patterns p2'.p_patterns;
                 p_iterations   = merge_new p1'.p_iterations p2'.p_iterations;
                 p_flakes       = merge_new p1'.p_flakes p2'.p_flakes;
+                p_in_contracts = merge_new p1'.p_in_contracts p2'.p_in_contracts;
+                p_out_contracts = merge_new p1'.p_out_contracts p2'.p_out_contracts;
                 p_provenance   = merge_new p1'.p_provenance p2'.p_provenance;
                }
            )

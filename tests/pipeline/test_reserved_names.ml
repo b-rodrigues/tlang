@@ -36,6 +36,8 @@ let minimal_pipeline exprs : pipeline_result =
     p_patterns = [];
     p_iterations = [];
     p_flakes = [];
+    p_in_contracts = [];
+    p_out_contracts = [];
     p_provenance = [];
   }
 

@@ -248,6 +248,8 @@ let rec value_to_yojson (v : Ast.value) : Yojson.Safe.t =
       raise (JSONError "value_to_yojson: VNDArray is not supported for JSON serialization")
   | VIntent _ ->
       raise (JSONError "value_to_yojson: VIntent is not supported for JSON serialization")
+  | VContract c -> Contract.to_json c
+  | VColSpec c -> Contract.column_to_json c
   | VNode _ ->
       raise (JSONError "value_to_yojson: VNode is not supported for JSON serialization")
   | VExpr _ ->
