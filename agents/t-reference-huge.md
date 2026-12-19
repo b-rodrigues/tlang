@@ -9928,18 +9928,18 @@ Now that you can work with numerical arrays, explore statistical modeling and re
 
 - **Node-level contracts and verification (`contract`, `col`, `contract_to_json`, `contract_check`, `t verify`)**:
   - **First-class contracts**: Declare column guarantees (`type`, `na_allowed`, `unique`, numeric `min`/`max`, `in_set`) and relational invariants (`row_count_preserved`, `keys_subset_of`) with `contract(...)` and `col(...)`, and attach them to `node`, `rn`, `pyn`, `jln`, `qn`, and `shn` via `out_contract` and `in_contract`. Types normalize to `"int"`, `"double"`, `"string"`, `"bool"`, `"date"`, and `"datetime"`.
-  - **Static compatibility checks (`t check --schema`)**: Checks producer/consumer contract entailment across the DAG (`contract_mismatch` diagnostics in the `schema` phase) before any Nix build, validates `in_contract` and invariant node references, propagates `out_contract` schemas to downstream nodes, and checks `in_contract` requirements against inferred producer schemas when no `out_contract` is set.
-  - **T-owned artifact verification (`t verify`)**: Verifies Arrow IPC/Feather, Parquet, CSV, and JSON artifacts directly inside Nix node derivations using `tBin` (no extra R, Python, or Julia dependencies required), writing `$out/contract.json` and `$out/evidence.json` sidecars. Supports `--phase pre|post|all`, `--pre-evidence` merging to avoid double-checking inputs, and explicit rejection of unsupported binary formats (gzip/RDS, Python pickle, T default binary serialization, unknown binaries).
+  - **Static compatibility checks (`t check --schema`)**: Checks producer/consumer contract entailment across the DAG (`contract_mismatch` diagnostics in the `schema` phase) before any Nix build, validates that `in_contract` and invariant `from` entries name direct dependencies, rejects relational invariants inside `in_contract`, checks native T `out_contract` declarations against statically inferred schemas, propagates `out_contract` schemas to downstream nodes, and checks `in_contract` requirements against inferred producer schemas when no `out_contract` is set.
+  - **T-owned artifact verification (`t verify`)**: Verifies Arrow IPC file format, Parquet, CSV, and JSON artifacts directly inside Nix node derivations using `tBin` (no extra R, Python, or Julia dependencies required), writing `$out/contract.json` and `$out/evidence.json` sidecars. Supports `--phase pre|post|all` (validated), `--pre-evidence` merging with recomputed top-level `status`/`authority`, and explicit rejection of unsupported binary formats (Arrow IPC stream, gzip/RDS, Python pickle, T default binary serialization, unknown binaries).
   - **Enforcement policies**: Supports `"strict"` (default; fails the Nix derivation), `"soft"` (writes a `VError` JSON artifact with `code = "AssertionError"` and `context.kind = "ContractError"`, skipping the node body on pre-step failure), `"warn"` (logs warnings, appends `ContractWarning` entries to `$out/warnings`, records `"status": "fail"` with `"policy": "warn"` in evidence, and continues), and `"assume"` (skips runtime checks and invariants, recording `"status": "unverified"` and `"authority": "assumed"`).
-  - **Introspection and provenance**: `explain(p.node)` exposes `contract_evidence` as structured T data (`NA` when absent). `contract_check(df, contract)` runs the same verifier in the REPL and returns structured check dicts. `t provenance` / `t_provenance()` embeds per-node contract evidence in JSON (`contract_evidence`), RO-Crate (`contractEvidence`), and CycloneDX SBOM (`tlang:contract_evidence`) manifests when `include_meta = true`.
+  - **Introspection and provenance**: `explain(p.node)` exposes `contract_evidence` as structured T data (`NA` when absent). `contract_check(df, contract)` runs the same verifier in the REPL (materializing lazy frames) and returns structured check dicts. `t provenance` / `t_provenance()` embeds per-node contract evidence in JSON (`contract_evidence`), RO-Crate (`contractEvidence`), and CycloneDX SBOM (`tlang:contract_evidence`) manifests when `include_meta = true`.
   - **Pipeline algebra support**: `rename_node`, `swap`, `rewire`, `pipeline_of`, `chain`, `parallel`, `union`, `difference`, `intersect`, `patch`, `filter_node`, `select_node`, `arrange_node`, and dynamic branching (`expand_pipeline`) preserve and rewrite contract references.
   - **Unified foreign DataFrame metadata**: `r_save_meta`, `py_save_meta`, and `jl_save_meta` now emit `columns`, `dtypes`, and `na_counts` alongside `features` for compatibility. `t check --schema --hydrate-foreign` reads `columns` or `features` and parses `dtypes` as either an R object map or a Python/Julia array.
   - **Documentation**: Added [Node-Level Contracts and Verification](node-contracts.md) and updated [node-contracts-design.md](node-contracts-design.md), [api-reference.md](api-reference.md), [index.md](index.md), `README.md`, and `summary.md`.
 
 ### Fixes
 
-- **Contract checking accuracy**: Enforced `producer ⊆ consumer` for `in_set` entailment, preserved JSON integers as `int` rather than coercing to `double`, rejected `NaN` values and non-finite/non-numeric `min`/`max` bounds, preserved existing node `VError` artifacts during post-step verification, and stopped user bindings named `col`/`contract` from being shadowed by the special forms.
-- **Nix and foreign metadata hygiene**: Escaped embedded contract JSON for Nix indented strings (`${...}` and `'`), kept custom-flake variable rewriting out of contract JSON, ran the pre-verification step after `chmod` and dependency exports, passed `--dep` for invariant-only `out_contract`s, fixed Julia `jl_save_meta` dtype helper syntax and case-insensitive matching, and mapped PyArrow `date32`/`date64` to `"date"`.
+- **Contract checking correctness**: Fixed `verify_table` so `unique`, `min`/`max`, and `in_set` checks run even when `na_allowed = true`. Recomputed top-level `status` and `authority` after merging `--pre-evidence` inputs. Enforced `producer ⊆ consumer` for `in_set` entailment, preserved JSON integers as `int` rather than coercing to `double`, kept single-row JSON objects with list fields from turning into column maps, handled `ArrowNA` columns clearly, formatted float `in_set` values with `%.15g`, validated `schema_version`, rejected `NaN` values and non-finite/non-numeric `min`/`max` bounds, rejected extra positional arguments to `col(...)`, preserved existing node `VError` artifacts during post-step verification, and stopped user bindings named `col`/`contract` from being shadowed by the special forms.
+- **Nix and foreign metadata hygiene**: Removed extra blank lines for nodes without contracts (so uncontracted derivation hashes stay unchanged), matched contract injection markers uniquely from the edges, escaped embedded contract JSON for Nix indented strings (`${...}` and `'`), kept custom-flake variable rewriting out of contract JSON, ran the pre-verification step after `chmod` and dependency exports, passed `--dep` for invariant-only `out_contract`s, removed the Python `to_pandas()` fallback copy in `_tlang_df_meta`, fixed Julia `jl_save_meta` dtype helper syntax and case-insensitive matching, and mapped PyArrow `date32`/`date64` to `"date"`.
 - **Cache invalidation notice**: Updating `r_save_meta`, `py_save_meta`, and `jl_save_meta` changes the derivation hash of existing R, Python, and Julia pipeline nodes, so cached foreign node builds will rebuild once on upgrade.
 
 ## [0.57.0] - 2026-12-04
@@ -19104,14 +19104,14 @@ Typing an unknown magic command triggers fuzzy matching: `%objcts` suggests `Did
 # Statistical Models & Tidy Output
 
 > [!IMPORTANT]
-> **Native Support Note**: $T$ provides native implementations for Linear Models (`lm`) and PMML-imported **Decision Trees** and **Random Forests**. For other advanced modeling (GLMs, Mixed Models, Machine Learning), $T$ uses a polyglot approach where models are trained in R, Python, or Julia nodes and exchanged through PMML or ONNX.
+> **Native Support Note**: T provides native implementations for Linear Models (`lm`) and PMML-imported **Decision Trees** and **Random Forests**. For other advanced modeling (GLMs, Mixed Models, Machine Learning), T uses a polyglot approach where models are trained in R, Python, or Julia nodes and exchanged through PMML or ONNX.
 
-$T$ treats models as first-class objects that can be summarized and evaluated regardless of which runtime created them.
+T treats models as first-class objects that can be summarized and evaluated regardless of which runtime created them.
 
 ## Fitting Models
 
 ### `lm()` — Linear Regression (Native)
-Fits an Ordinary Least Squares (OLS) model. Following $T$'s "Data First" philosophy, the dataset is the first argument.
+Fits an Ordinary Least Squares (OLS) model. Following T's "Data First" philosophy, the dataset is the first argument.
 
 ```t
 -- Positional: data, then formula
@@ -19122,7 +19122,7 @@ model = lm(data = mtcars, formula = mpg ~ wt + hp)
 ```
 
 ### Advanced Modeling (Polyglot)
-To fit models beyond simple OLS, use `R`, `Python`, or `Julia` nodes within a $T$ pipeline. These nodes can serialize model artifacts through PMML or ONNX depending on the scoring path you want.
+To fit models beyond simple OLS, use `R`, `Python`, or `Julia` nodes within a T pipeline. These nodes can serialize model artifacts through PMML or ONNX depending on the scoring path you want.
 
 #### Example: Logistic Regression in R
 ```t
@@ -19156,7 +19156,7 @@ model = read_node("model_node")
 ```
 
 #### Example: Neural Network in Julia (Flux)
-Julia nodes are particularly powerful for deep learning. $T$ handles Julia's "World Age" issues automatically, allowing you to train complex Flux models and export them as ONNX artifacts.
+Julia nodes are particularly powerful for deep learning. T handles Julia's "World Age" issues automatically, allowing you to train complex Flux models and export them as ONNX artifacts.
 
 ```t
 p = pipeline {
@@ -19180,9 +19180,9 @@ predict(new_data, model) -- Native ONNX scoring in T
 ## Model Inspection & Diagnostics
 
 > [!TIP]
-> **Native Convenience**: All model inspection and diagnostic functions are implemented natively in $T$. This means that even if a model was originally trained in R or Python (and imported via PMML), you can perform summaries, calculate residuals, and run hypothesis tests **without** needing an active R or Python environment. This approach provides significant speed advantages and simplifies high-performance pipelines.
+> **Native Convenience**: All model inspection and diagnostic functions are implemented natively in T. This means that even if a model was originally trained in R or Python (and imported via PMML), you can perform summaries, calculate residuals, and run hypothesis tests **without** needing an active R or Python environment. This approach provides significant speed advantages and simplifies high-performance pipelines.
 
-$T$ adopts the `broom` philosophy: model outputs should be DataFrames or Tidy Dictionaries.
+T adopts the `broom` philosophy: model outputs should be DataFrames or Tidy Dictionaries.
 
 ### `summary(model)`
 Returns a tidy representation of coefficients. It returns a `Dict` where the tidy `DataFrame` is in `_tidy_df`.
@@ -19256,10 +19256,10 @@ In polyglot pipelines, nodes frequently train models using **R**, **Python**, or
 
 While native T models can be passed directly to `summary()` or `fit_stats()`, inspecting foreign models traditionally required starting the foreign runtime and deserializing large artifacts into memory.
 
-To eliminate this overhead at inspection time, $T$ provides **read-time foreign metadata introspection**:
+To eliminate this overhead at inspection time, T provides **read-time foreign metadata introspection**:
 
-1. **Automatic sidecar generation**: During Nix derivation execution in the sandbox, $T$'s runtime emitters (`r_save_meta`, `py_save_meta`, `jl_save_meta`) inspect the returned object and write an uncompressed JSON metadata sidecar (`$out/meta`) alongside the artifact.
-2. **Instant access**: In $T$, calling `explain(p.node_name)` exposes this sidecar under `.foreign_meta`. It can be queried in milliseconds without loading the artifact or initializing R, Python, or Julia.
+1. **Automatic sidecar generation**: During Nix derivation execution in the sandbox, T's runtime emitters (`r_save_meta`, `py_save_meta`, `jl_save_meta`) inspect the returned object and write an uncompressed JSON metadata sidecar (`$out/meta`) alongside the artifact.
+2. **Instant access**: In T, calling `explain(p.node_name)` exposes this sidecar under `.foreign_meta`. It can be queried in milliseconds without loading the artifact or initializing R, Python, or Julia.
 3. **CLI & Agent inspection**: From the shell, `t explain --node p.node_name` (and `t explain --json --node p.node_name`) prints the metadata and DAG lineage.
 
 #### Supported Metadata Fields
@@ -19402,7 +19402,7 @@ v = vcov(model)
 
 ## Prediction
 
-The `predict(data, model)` function performs vectorized predictions natively in $T$ for native, PMML-backed, and ONNX-backed models.
+The `predict(data, model)` function performs vectorized predictions natively in T for native, PMML-backed, and ONNX-backed models.
 
 ```t
 -- Fast, native evaluation in T
@@ -19410,18 +19410,18 @@ The `predict(data, model)` function performs vectorized predictions natively in 
 preds = predict(new_data, model)
 ```
 
-$T$ supports various link functions for GLMs (imported via PMML), including **Logit**, **Probit**, **Log**, **Inverse**, and **Cloglog**.
+T supports various link functions for GLMs (imported via PMML), including **Logit**, **Probit**, **Log**, **Inverse**, and **Cloglog**.
 
-> **PMML Trees & Boosting**: $T$ can now evaluate PMML-imported **Decision Trees**, **Random Forests**, and **XGBoost (GBTree)** models natively (no external runtime). This includes PMML exports from **scikit-learn** via `sklearn2pmml`. Use `t_read_pmml()` to load the model and `predict(df, model)` to score new data.
+> **PMML Trees & Boosting**: T can now evaluate PMML-imported **Decision Trees**, **Random Forests**, and **XGBoost (GBTree)** models natively (no external runtime). This includes PMML exports from **scikit-learn** via `sklearn2pmml`. Use `t_read_pmml()` to load the model and `predict(df, model)` to score new data.
 
-> **ONNX Native Inference**: $T$ can run ONNX models natively through ONNX Runtime using `t_read_onnx()` plus `predict(df, model)`. The current implementation supports single-input/single-output models and expects the selected numeric feature columns to match the model input width.
+> **ONNX Native Inference**: T can run ONNX models natively through ONNX Runtime using `t_read_onnx()` plus `predict(df, model)`. The current implementation supports single-input/single-output models and expects the selected numeric feature columns to match the model input width.
 
 ---
 
 ## Model Interchange: PMML and ONNX
 
 ### Why PMML?
-The **Predictive Model Markup Language (PMML)** is the bridge between $T$ and other runtimes when you want T-native scoring. It allows:
+The **Predictive Model Markup Language (PMML)** is the bridge between T and other runtimes when you want T-native scoring. It allows:
 1. **R Integration**: Using any R model that has a PMML exporter (e.g. `stats::glm`, `survival::coxph`).
 2. **Python Integration**: Using `scikit-learn` or `statsmodels`.
 3. **Reproducibility**: Models persist independently of the original runtime code.
@@ -19433,13 +19433,13 @@ The **Predictive Model Markup Language (PMML)** is the bridge between $T$ and ot
 3. **R/Python/Julia Runtime Loading**: Reading models via the `onnx` R package, Python `onnxruntime`, or Julia `ONNXRunTime`. Note: the R `onnx` package needs Python through `reticulate`, which T's Nix R nodes do not ship — R-side ONNX reading and scoring fails there, so use Python directly (`onnxruntime`) or T-native scoring (`t_read_onnx` plus `predict`) instead.
 4. **Broader Coverage**: Neural-network and non-PMML model families that PMML cannot represent well.
 
-Use `^pmml` when you want T's hand-written classical-model evaluator. Use `^onnx` when you want a portable model artifact with native ONNX Runtime inference in T or cross-runtime execution in Python or Julia (R nodes cannot run ONNX artifacts for the reason above). $T$ ensures that ONNX models trained in Python (Scikit-Learn) or Julia (Flux) produce consistent results when evaluated natively in $T$.
+Use `^pmml` when you want T's hand-written classical-model evaluator. Use `^onnx` when you want a portable model artifact with native ONNX Runtime inference in T or cross-runtime execution in Python or Julia (R nodes cannot run ONNX artifacts for the reason above). T ensures that ONNX models trained in Python (Scikit-Learn) or Julia (Flux) produce consistent results when evaluated natively in T.
 
 > [!NOTE]
-> **Julia World Age**: When using Julia libraries that generate code at runtime (like Flux or Zygote), $T$ automatically wraps execution in `Base.invokelatest` to prevent "World Age" errors. This makes Julia nodes as robust as Python or R nodes for complex modeling tasks.
+> **Julia World Age**: When using Julia libraries that generate code at runtime (like Flux or Zygote), T automatically wraps execution in `Base.invokelatest` to prevent "World Age" errors. This makes Julia nodes as robust as Python or R nodes for complex modeling tasks.
 
 ### Cross-Runtime Consistency
-$T$'s statistical evaluator is verified against R's reference implementation. Results match R's `broom::tidy()` and `stats::predict()` exactly.
+T's statistical evaluator is verified against R's reference implementation. Results match R's `broom::tidy()` and `stats::predict()` exactly.
 
 ---
 
@@ -20009,7 +20009,7 @@ By querying the `.drv` path, developers can perform low-level audits, inspect ge
 
 # FILE: docs/node-contracts-design.md
 
-# Node-Level Contracts & Verification (Design Brainstorm)
+# Node-Level Contracts & Verification (Design)
 
 > **Status:** Implemented (Stages 1–4): contract model & canonical JSON, static `t check --schema` entailment with `contract_mismatch`, T-owned `t verify` inside Nix derivations with `contract.json`/`evidence.json`, metadata sidecar unification (`columns`/`dtypes`/`na_counts`), and provenance/explain evidence integration. Stages 5–6 remain future work. See the [user guide](node-contracts.md).
 > This document captures an architectural brainstorm for adding node-level contracts, verification evidence, and trust-aware provenance to T pipelines, cross-checked against existing infrastructure in the T codebase.
@@ -20157,7 +20157,7 @@ Invariants like `row_count_preserved` are **binary relations** between an upstre
 | **1. Contract model & JSON wire format** | Declarative T `contract(...)` values (columns, normalized types shared with `semantic_type.ml` / `schema_check.ml`, `na_allowed`, bounds, sets, uniqueness, row counts, relational invariants, enforcement policy) + canonical JSON serialization. | Shared language-independent contract representation. |
 | **2. Pre-build static compatibility (`t check --schema`)** | Check producer `out_contract` -> consumer `in_contract` entailment (`Contract_mismatch` diagnostic class in `diagnostics.mli`) and feed `out_contract` into downstream T column checks. | Catches schema/NA/type mismatches across R, Python, Julia, and T before any Nix build. |
 | **3. T-owned artifact verifier in Nix derivations** | Invoke `tBin` inside `nix_emit_node.ml` to check Arrow IPC, Parquet, CSV, and JSON artifacts against contracts and emit `$out/contract.json` + `$out/evidence.json`. | Covers R, Python, Julia, T, and Shell tabular nodes in one OCaml implementation with highest trust. |
-| **4. Introspection & provenance integration** | Surface evidence in `explain(p.node)`, `pipeline_overview()`, `t-lsp` hover, and `t provenance` (RO-Crate / SBOM); unify `r_save_meta`/`py_save_meta`/`jl_save_meta` DataFrame metadata (`columns`, `dtypes`, `na_counts`). | End-to-end observability and auditable provenance. |
+| **4. Introspection & provenance integration** | Surface evidence in `explain(p.node)` and `t provenance` (RO-Crate / SBOM); unify `r_save_meta`/`py_save_meta`/`jl_save_meta` DataFrame metadata (`columns`, `dtypes`, `na_counts`). (`pipeline_overview()` and `t-lsp` hover integration remain follow-ups.) | End-to-end observability and auditable provenance. |
 | **5. Runtime hooks in existing `tlang` packages** | Add opt-in checking helpers to `r-package/`, `py-package/`, and `jl-package/` for opaque runtime objects (models, matrices, non-Arrow artifacts), emitting `runtime_verified` evidence. | Extends contracts beyond tabular/Arrow boundaries. |
 | **6. Advanced verification (future)** | `propcraft` test-data synthesis from `in_contract`; static/symbolic proofs for pure `colcraft` subsets (e.g., `mutate`/`arrange` proving `row_count_preserved`, `drop_na($x)` proving `na_allowed = false`). | Upgrades selected guarantees from `t_verified` to `static` / `proven`. |
 
@@ -20190,6 +20190,17 @@ Contracts are first-class T values. They compose with pipeline operations such a
 ## Quick Start
 
 ```t
+clean_schema = contract(
+  columns = [
+    age: col("int", na_allowed = false, min = 0, max = 120),
+    income: col("double", na_allowed = false, min = 0.0),
+    group: col("string", na_allowed = false, in_set = ["low", "mid", "high"]),
+    id: col("int", na_allowed = false, unique = true)
+  ],
+  policy = "strict",
+  name = "clean_schema"
+)
+
 clean_contract = contract(
   columns = [
     age: col("int", na_allowed = false, min = 0, max = 120),
@@ -20218,7 +20229,7 @@ p = pipeline {
     deps = [clean],
     serializer = ^json,
     deserializer = ^csv,
-    in_contract = [clean: clean_contract]
+    in_contract = [clean: clean_schema]
   )
 }
 ```
@@ -20347,7 +20358,8 @@ T checks these conditions:
 7. If the consumer sets `min`, the producer must guarantee a lower bound at least as high.
 8. If the consumer sets `max`, the producer must guarantee an upper bound at least as low.
 9. If the consumer sets `in_set`, the producer must declare a set that is a subset of the consumer set.
-10. Each invariant `from` reference names a real sibling node.
+10. Each invariant `from` reference names a direct dependency of that node. Relational invariants belong on `out_contract` (not `in_contract`).
+11. For native T nodes with both a statically inferred schema and an `out_contract`, each declared contract column must exist and have a compatible type.
 
 When the producer has no `out_contract`, T uses the producer's static inferred schema (for example, a native T expression or a hydrated foreign metadata sidecar) to check required columns and types.
 
@@ -20381,33 +20393,38 @@ p = pipeline {
 
 ## Build-Time Verification
 
-When a node has an input or output contract, T adds contract files and verification steps to its Nix derivation.
+When a node has an input or output contract, T splits it into separate Nix derivations while keeping the node's public name unchanged:
 
-### Pre-step
+- **`<node>__contract_pre`** (only when `in_contract` is present): checks dependency artifacts against `in_contract` before the node runs. On a strict failure, T prints the evidence JSON to stderr and exits `1`, so expensive node compute never starts.
+- **`<node>__unverified`**: runs the actual R, Python, Julia, T, Quarto, or Shell computation with `T_COLLECT_NA_COUNTS=1`. Because it does not embed contract JSON, editing an `out_contract` (for example changing bounds or policy) does **not** re-run the computation.
+- **`<node>`** (public derivation): copies the unverified output, runs `t verify` for `out_contract` and relational invariants, merges input evidence from `<node>__contract_pre` (`--pre-evidence`), writes `$out/contract.json` and `$out/evidence.json`, and fails on strict violations (printing the full evidence JSON to stderr while keeping `<node>__unverified` cached in the Nix store).
 
-For each `in_contract`, the derivation:
+Nodes without contracts still emit a single derivation with no extra lines or `T_COLLECT_NA_COUNTS`.
+
+### Pre-step (`<node>__contract_pre`)
+
+For each `in_contract`, the pre-verification derivation:
 
 1. Writes the contract JSON inside the build directory.
-2. Runs `t verify` on the matching dependency artifact.
-3. Stops the derivation on a strict failure.
+2. Runs `t verify` on the matching dependency artifact (`T_INPUT_<dep>`).
+3. Prints evidence JSON to stderr and stops on a strict failure (blocking `<node>__unverified`).
+4. Writes a `VError` JSON artifact (`class = VError`, `meta.kind = "error"`) on a soft failure; `<node>__unverified` copies it through without running the node body.
+5. Writes `ContractWarning` entries to `$out/warnings` on a warn failure; runtime warning writers append to this file instead of overwriting it.
 
-The dependency artifact is read from the normal dependency export (`T_INPUT_<dep>`).
+### Post-step (`<node>`)
 
-### Node execution
+For an `out_contract`, the public verification derivation:
 
-T runs the node as usual: R, Python, Julia, T, Quarto, or Shell.
+1. Copies `<node>__unverified/*` into `$out/`.
+2. Runs `t verify` on `$out/artifact` (preserving an existing node `VError` artifact instead of overwriting it).
+3. Checks relational invariants against dependency artifacts.
+4. Merges input verification results from `--pre-evidence` (so inputs are not checked twice) and writes `$out/evidence.json`.
+5. Copies the combined contract bundle to `$out/contract.json`.
+6. Prints `$out/evidence.json` to stderr and stops on a strict failure (leaving `<node>__unverified` cached for inspection).
 
-### Post-step
+Downstream R, Python, Julia, and T nodes already check the upstream `class` sidecar for `VError` before invoking CSV, Parquet, IPC, or JSON readers (and JSON helpers are always injected whenever a node has dependencies), so soft-fail contract artifacts read back cleanly as `VError` data instead of parse errors.
 
-For an `out_contract`, the derivation:
-
-1. Runs `t verify` on `$out/artifact` (preserving an existing node `VError` artifact instead of overwriting it).
-2. Checks relational invariants against dependency artifacts.
-3. Merges input verification results from `--pre-evidence` (so inputs are not checked twice) and writes `$out/evidence.json`.
-4. Copies the combined contract bundle to `$out/contract.json`.
-5. Stops the derivation on a strict failure.
-
-The contract JSON is part of the derivation input. When you change a contract, the Nix derivation hash changes, and T does not reuse stale evidence from an older build.
+Because the contract JSON is part of the verification derivation inputs, modifying a contract changes `<node>`'s derivation hash and never reuses stale evidence from an older build.
 
 ### Sidecars
 
