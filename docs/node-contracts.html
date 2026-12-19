@@ -464,22 +464,55 @@ p = pipeline {
 <code>"high"</code>, but <code>model</code> requires a narrower set.</p>
 <hr />
 <h2 id="build-time-verification">Build-Time Verification</h2>
-<p>When a node has an input or output contract, T adds contract files
-and verification steps to its Nix derivation.</p>
-<h3 id="pre-step">Pre-step</h3>
-<p>For each <code>in_contract</code>, the derivation:</p>
+<p>When a node has an input or output contract, T splits it into
+separate Nix derivations while keeping the node’s public name
+unchanged:</p>
+<ul>
+<li><strong><code>&lt;node&gt;__contract_pre</code></strong> (only when
+<code>in_contract</code> is present): checks dependency artifacts
+against <code>in_contract</code> before the node runs. On a strict
+failure, T prints the evidence JSON to stderr and exits <code>1</code>,
+so expensive node compute never starts.</li>
+<li><strong><code>&lt;node&gt;__unverified</code></strong>: runs the
+actual R, Python, Julia, T, Quarto, or Shell computation with
+<code>T_COLLECT_NA_COUNTS=1</code>. Because it does not embed contract
+JSON, editing an <code>out_contract</code> (for example changing bounds
+or policy) does <strong>not</strong> re-run the computation.</li>
+<li><strong><code>&lt;node&gt;</code></strong> (public derivation):
+copies the unverified output, runs <code>t verify</code> for
+<code>out_contract</code> and relational invariants, merges input
+evidence from <code>&lt;node&gt;__contract_pre</code>
+(<code>--pre-evidence</code>), writes <code>$out/contract.json</code>
+and <code>$out/evidence.json</code>, and fails on strict violations
+(printing the full evidence JSON to stderr while keeping
+<code>&lt;node&gt;__unverified</code> cached in the Nix store).</li>
+</ul>
+<p>Nodes without contracts still emit a single derivation with no extra
+lines or <code>T_COLLECT_NA_COUNTS</code>.</p>
+<h3 id="pre-step-node__contract_pre">Pre-step
+(<code>&lt;node&gt;__contract_pre</code>)</h3>
+<p>For each <code>in_contract</code>, the pre-verification
+derivation:</p>
 <ol type="1">
 <li>Writes the contract JSON inside the build directory.</li>
-<li>Runs <code>t verify</code> on the matching dependency artifact.</li>
-<li>Stops the derivation on a strict failure.</li>
+<li>Runs <code>t verify</code> on the matching dependency artifact
+(<code>T_INPUT_&lt;dep&gt;</code>).</li>
+<li>Prints evidence JSON to stderr and stops on a strict failure
+(blocking <code>&lt;node&gt;__unverified</code>).</li>
+<li>Writes a <code>VError</code> JSON artifact
+(<code>class = VError</code>, <code>meta.kind = "error"</code>) on a
+soft failure; <code>&lt;node&gt;__unverified</code> copies it through
+without running the node body.</li>
+<li>Writes <code>ContractWarning</code> entries to
+<code>$out/warnings</code> on a warn failure; runtime warning writers
+append to this file instead of overwriting it.</li>
 </ol>
-<p>The dependency artifact is read from the normal dependency export
-(<code>T_INPUT_&lt;dep&gt;</code>).</p>
-<h3 id="node-execution">Node execution</h3>
-<p>T runs the node as usual: R, Python, Julia, T, Quarto, or Shell.</p>
-<h3 id="post-step">Post-step</h3>
-<p>For an <code>out_contract</code>, the derivation:</p>
+<h3 id="post-step-node">Post-step (<code>&lt;node&gt;</code>)</h3>
+<p>For an <code>out_contract</code>, the public verification
+derivation:</p>
 <ol type="1">
+<li>Copies <code>&lt;node&gt;__unverified/*</code> into
+<code>$out/</code>.</li>
 <li>Runs <code>t verify</code> on <code>$out/artifact</code> (preserving
 an existing node <code>VError</code> artifact instead of overwriting
 it).</li>
@@ -489,11 +522,18 @@ it).</li>
 <code>$out/evidence.json</code>.</li>
 <li>Copies the combined contract bundle to
 <code>$out/contract.json</code>.</li>
-<li>Stops the derivation on a strict failure.</li>
+<li>Prints <code>$out/evidence.json</code> to stderr and stops on a
+strict failure (leaving <code>&lt;node&gt;__unverified</code> cached for
+inspection).</li>
 </ol>
-<p>The contract JSON is part of the derivation input. When you change a
-contract, the Nix derivation hash changes, and T does not reuse stale
-evidence from an older build.</p>
+<p>Downstream R, Python, Julia, and T nodes already check the upstream
+<code>class</code> sidecar for <code>VError</code> before invoking CSV,
+Parquet, IPC, or JSON readers (and JSON helpers are always injected
+whenever a node has dependencies), so soft-fail contract artifacts read
+back cleanly as <code>VError</code> data instead of parse errors.</p>
+<p>Because the contract JSON is part of the verification derivation
+inputs, modifying a contract changes <code>&lt;node&gt;</code>’s
+derivation hash and never reuses stale evidence from an older build.</p>
 <h3 id="sidecars">Sidecars</h3>
 <p>Each built node keeps its normal files and adds or updates these
 files:</p>

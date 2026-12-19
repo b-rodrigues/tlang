@@ -219,33 +219,38 @@ p = pipeline {
 
 ## Build-Time Verification
 
-When a node has an input or output contract, T adds contract files and verification steps to its Nix derivation.
+When a node has an input or output contract, T splits it into separate Nix derivations while keeping the node's public name unchanged:
 
-### Pre-step
+- **`<node>__contract_pre`** (only when `in_contract` is present): checks dependency artifacts against `in_contract` before the node runs. On a strict failure, T prints the evidence JSON to stderr and exits `1`, so expensive node compute never starts.
+- **`<node>__unverified`**: runs the actual R, Python, Julia, T, Quarto, or Shell computation with `T_COLLECT_NA_COUNTS=1`. Because it does not embed contract JSON, editing an `out_contract` (for example changing bounds or policy) does **not** re-run the computation.
+- **`<node>`** (public derivation): copies the unverified output, runs `t verify` for `out_contract` and relational invariants, merges input evidence from `<node>__contract_pre` (`--pre-evidence`), writes `$out/contract.json` and `$out/evidence.json`, and fails on strict violations (printing the full evidence JSON to stderr while keeping `<node>__unverified` cached in the Nix store).
 
-For each `in_contract`, the derivation:
+Nodes without contracts still emit a single derivation with no extra lines or `T_COLLECT_NA_COUNTS`.
+
+### Pre-step (`<node>__contract_pre`)
+
+For each `in_contract`, the pre-verification derivation:
 
 1. Writes the contract JSON inside the build directory.
-2. Runs `t verify` on the matching dependency artifact.
-3. Stops the derivation on a strict failure.
+2. Runs `t verify` on the matching dependency artifact (`T_INPUT_<dep>`).
+3. Prints evidence JSON to stderr and stops on a strict failure (blocking `<node>__unverified`).
+4. Writes a `VError` JSON artifact (`class = VError`, `meta.kind = "error"`) on a soft failure; `<node>__unverified` copies it through without running the node body.
+5. Writes `ContractWarning` entries to `$out/warnings` on a warn failure; runtime warning writers append to this file instead of overwriting it.
 
-The dependency artifact is read from the normal dependency export (`T_INPUT_<dep>`).
+### Post-step (`<node>`)
 
-### Node execution
+For an `out_contract`, the public verification derivation:
 
-T runs the node as usual: R, Python, Julia, T, Quarto, or Shell.
+1. Copies `<node>__unverified/*` into `$out/`.
+2. Runs `t verify` on `$out/artifact` (preserving an existing node `VError` artifact instead of overwriting it).
+3. Checks relational invariants against dependency artifacts.
+4. Merges input verification results from `--pre-evidence` (so inputs are not checked twice) and writes `$out/evidence.json`.
+5. Copies the combined contract bundle to `$out/contract.json`.
+6. Prints `$out/evidence.json` to stderr and stops on a strict failure (leaving `<node>__unverified` cached for inspection).
 
-### Post-step
+Downstream R, Python, Julia, and T nodes already check the upstream `class` sidecar for `VError` before invoking CSV, Parquet, IPC, or JSON readers (and JSON helpers are always injected whenever a node has dependencies), so soft-fail contract artifacts read back cleanly as `VError` data instead of parse errors.
 
-For an `out_contract`, the derivation:
-
-1. Runs `t verify` on `$out/artifact` (preserving an existing node `VError` artifact instead of overwriting it).
-2. Checks relational invariants against dependency artifacts.
-3. Merges input verification results from `--pre-evidence` (so inputs are not checked twice) and writes `$out/evidence.json`.
-4. Copies the combined contract bundle to `$out/contract.json`.
-5. Stops the derivation on a strict failure.
-
-The contract JSON is part of the derivation input. When you change a contract, the Nix derivation hash changes, and T does not reuse stale evidence from an older build.
+Because the contract JSON is part of the verification derivation inputs, modifying a contract changes `<node>`'s derivation hash and never reuses stale evidence from an older build.
 
 ### Sidecars
 

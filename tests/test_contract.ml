@@ -329,16 +329,32 @@ let run_tests pass_count fail_count failures _eval_string eval_string_env test t
     in
     loop 0
   in
-  check "contract pre block runs after chmod and exports"
-    (let chmod_i = idx_of emitted_both "chmod -R u+w ." in
-     let exp_i = idx_of emitted_both "export T_INPUT_raw=" in
-     let pre_i = idx_of emitted_both "--phase pre" in
-     chmod_i >= 0 && exp_i > chmod_i && pre_i > exp_i);
+  check "contract pre block runs in separate __contract_pre drv"
+    (has_sub emitted_both "clean__contract_pre = stdenv.mkDerivation"
+     && has_sub emitted_both "clean__unverified = stdenv.mkDerivation"
+     && has_sub emitted_both "--phase pre");
   check "contract post block uses --pre-evidence and skips --in-contract"
     (let post_i = idx_of emitted_both "--phase post" in
      post_i >= 0 &&
      let post_tail = String.sub emitted_both post_i (String.length emitted_both - post_i) in
-     has_sub post_tail "--pre-evidence" && not (has_sub post_tail "--in-contract"));
+     has_sub post_tail "--pre-evidence"
+     && not (has_sub post_tail "--in-contract")
+     && has_sub post_tail "cat \"$out/evidence.json\" >&2");
+  check "editing out_contract keeps __unverified derivation identical"
+    (let extract_raw s =
+       let start_i = idx_of s "clean__unverified = stdenv.mkDerivation" in
+       let end_i = idx_of s "\n  clean = stdenv.mkDerivation" in
+       if start_i >= 0 && end_i > start_i then String.sub s start_i (end_i - start_i) else ""
+     in
+     let alt_contract = { inv_only_contract with c_policy = PolicyWarn } in
+     let emitted_alt =
+       Nix_emit_node.emit_node ("clean", node_expr) ["raw"] ["raw"; "clean"] []
+         "R" (mk_e "^csv") (mk_e "^csv") [] [] [] [] false None None []
+         [(Some "raw", good_contract)] (Some alt_contract) ~flake_env_name:None
+     in
+     let r1 = extract_raw emitted_both in
+     let r2 = extract_raw emitted_alt in
+     r1 <> "" && r1 = r2);
 
   (* ---- Regression: schema_of_meta_json supports object and array dtypes + date/datetime ---- *)
   let meta_r = {|{"columns":["a","d","ts"],"dtypes":{"a":"int","d":"date","ts":"datetime"}}|} in
@@ -621,10 +637,10 @@ let run_tests pass_count fail_count failures _eval_string eval_string_env test t
        chk.Contract.chk_name = "column:grp:in_set"
        && has_sub chk.chk_message "3 value(s)"
        && has_sub chk.chk_message "bad1, bad2") v_multi.ver_checks);
-  check "contracted node exports T_COLLECT_NA_COUNTS=1"
-    (has_sub emitted_both "export T_COLLECT_NA_COUNTS=1");
-  check "uncontracted node does not export T_COLLECT_NA_COUNTS=1"
-    (not (has_sub emitted_plain "T_COLLECT_NA_COUNTS=1"));
+  check "contracted node sets T_COLLECT_NA_COUNTS"
+    (has_sub emitted_both "T_COLLECT_NA_COUNTS = \"1\"");
+  check "uncontracted node does not set T_COLLECT_NA_COUNTS"
+    (not (has_sub emitted_plain "T_COLLECT_NA_COUNTS"));
   check "python warnings writer preserves existing warnings"
     (has_sub emitted_py "existing + cleaned");
   check "julia warnings writer preserves existing warnings"

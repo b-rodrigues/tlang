@@ -504,6 +504,9 @@ let emit_node (name, expr) deps all_pipeline_node_names import_lines runtime ser
       ("output", match out_contract with Some c -> Contract.to_json c | None -> `Null);
     ])
   in
+  let pre_drv_name = name ^ "__contract_pre" in
+  let raw_drv_name = name ^ "__unverified" in
+  let has_pre_drv = resolved_in_contracts <> [] in
   let contract_file_name prefix dep = "_contract_" ^ prefix ^ "_" ^ sanitize_env_var_suffix dep ^ ".json" in
   let heredoc_write path content =
     let escaped = Nix_utils.nix_escape_indented_code content in
@@ -511,6 +514,12 @@ let emit_node (name, expr) deps all_pipeline_node_names import_lines runtime ser
   in
   let dep_arg dep =
     [ "--dep"; shell_single_quote (dep ^ "=") ^ "\"$T_INPUT_" ^ sanitize_env_var_suffix dep ^ "\"" ]
+  in
+  let dep_export_lines ds =
+    ds
+    |> List.map (fun d ->
+         Printf.sprintf "      export %s=${%s}/artifact\n" (dep_input_env_var_name d) d)
+    |> String.concat ""
   in
   let invariant_deps =
     match out_contract with
@@ -526,63 +535,109 @@ let emit_node (name, expr) deps all_pipeline_node_names import_lines runtime ser
               List.fold_left (fun a d -> if List.mem d a then a else a @ [d]) acc deps
         ) [] c.c_invariants
   in
-  let contract_pre_block =
-    if not has_contracts then ""
+  let pre_contract_drv =
+    if not has_pre_drv then ""
     else
+      let in_deps =
+        List.fold_left (fun acc (d, _) -> if List.mem d acc then acc else acc @ [d]) [] resolved_in_contracts
+        |> List.filter (fun d -> List.mem d deps)
+      in
       let writes =
         heredoc_write "_contract.json" contract_bundle_json
         :: List.map (fun (dep, c) ->
              heredoc_write (contract_file_name "in" dep) (Contract.to_string c)) resolved_in_contracts
-        @ (match out_contract with
-           | Some c -> [heredoc_write "_contract_out.json" (Contract.to_string c)]
-           | None -> [])
       in
-      let pre_verify =
-        match resolved_in_contracts with
-        | [] -> []
-        | deps_with_contracts ->
-            let args =
-              [ "--node"; shell_single_quote name; "--runtime"; shell_single_quote runtime;
-                "--phase"; "pre"; "--artifact"; "\"$out/artifact\"" ]
-              @ List.concat_map (fun (dep, _) ->
-                  [ "--in-contract"; shell_single_quote (dep ^ "=" ^ contract_file_name "in" dep) ]
-                  @ dep_arg dep) deps_with_contracts
-              @ [ "--output"; "_contract_pre_evidence.json" ]
-            in
-            [
-              "      mkdir -p \"$out\"";
-              "      t verify " ^ String.concat " " args ^ " || exit 1";
-              "      if [ -f \"$out/class\" ] && [ \"$(cat \"$out/class\")\" = \"VError\" ]; then cp _contract_pre_evidence.json \"$out/evidence.json\"; cp _contract.json \"$out/contract.json\"; exit 0; fi";
-            ]
+      let args =
+        [ "--node"; shell_single_quote name; "--runtime"; shell_single_quote runtime;
+          "--phase"; "pre"; "--artifact"; "\"$out/artifact\"" ]
+        @ List.concat_map (fun (dep, _) ->
+            [ "--in-contract"; shell_single_quote (dep ^ "=" ^ contract_file_name "in" dep) ]
+            @ dep_arg dep) resolved_in_contracts
+        @ [ "--output"; "\"$out/evidence.json\"" ]
       in
-      String.concat "\n" ("      export T_COLLECT_NA_COUNTS=1" :: writes @ pre_verify)
+      Printf.sprintf {|
+  %s = stdenv.mkDerivation {
+    name = "%s";
+    buildInputs = [ tBin %s ];
+    buildCommand = ''
+      mkdir -p "$out"
+%s%s
+      t verify %s || { rc=$?; if [ -f "$out/evidence.json" ]; then cat "$out/evidence.json" >&2; fi; exit $rc; }
+      cp _contract.json "$out/contract.json"
+    '';
+  };
+|} pre_drv_name pre_drv_name (String.concat " " in_deps)
+        (dep_export_lines in_deps)
+        (String.concat "\n" writes ^ "\n")
+        (String.concat " " args)
   in
-  let contract_post_block =
+  let verify_contract_drv =
     if not has_contracts then ""
     else
-      match out_contract with
-      | None ->
-          String.concat "\n" [
-            "      if [ -f _contract_pre_evidence.json ]; then cp _contract_pre_evidence.json \"$out/evidence.json\"; fi";
-            "      cp _contract.json \"$out/contract.json\"";
-          ]
-      | Some _ ->
-          let pre_ev_args =
-            if resolved_in_contracts <> [] then [ "--pre-evidence"; "_contract_pre_evidence.json" ]
-            else []
-          in
-          let args =
-            [ "--node"; shell_single_quote name; "--runtime"; shell_single_quote runtime;
-              "--phase"; "post"; "--out-contract"; "_contract_out.json"; "--artifact"; "\"$out/artifact\"" ]
-            @ pre_ev_args
-            @ List.concat_map dep_arg invariant_deps
-            @ [ "--output"; "\"$out/evidence.json\"" ]
-          in
-          String.concat "\n" [
-            "      t verify " ^ String.concat " " args ^ " || exit 1";
-            "      cp _contract.json \"$out/contract.json\"";
-          ]
+      let post_deps =
+        List.fold_left (fun acc d -> if List.mem d acc then acc else acc @ [d]) [] invariant_deps
+      in
+      let build_inputs =
+        [ "tBin"; raw_drv_name ]
+        @ (if has_pre_drv then [ pre_drv_name ] else [])
+        @ post_deps
+      in
+      let body =
+        match out_contract with
+        | None ->
+            String.concat "\n" [
+              heredoc_write "_contract.json" contract_bundle_json;
+              Printf.sprintf "      if [ -f \"${%s}/evidence.json\" ]; then cp \"${%s}/evidence.json\" \"$out/evidence.json\"; fi" pre_drv_name pre_drv_name;
+              "      cp _contract.json \"$out/contract.json\"";
+            ]
+        | Some c ->
+            let pre_ev_args =
+              if has_pre_drv then [ "--pre-evidence"; Printf.sprintf "\"${%s}/evidence.json\"" pre_drv_name ]
+              else []
+            in
+            let args =
+              [ "--node"; shell_single_quote name; "--runtime"; shell_single_quote runtime;
+                "--phase"; "post"; "--out-contract"; "_contract_out.json"; "--artifact"; "\"$out/artifact\"" ]
+              @ pre_ev_args
+              @ List.concat_map dep_arg post_deps
+              @ [ "--output"; "\"$out/evidence.json\"" ]
+            in
+            String.concat "\n" [
+              heredoc_write "_contract.json" contract_bundle_json;
+              heredoc_write "_contract_out.json" (Contract.to_string c);
+              Printf.sprintf "      t verify %s || { rc=$?; if [ -f \"$out/evidence.json\" ]; then cat \"$out/evidence.json\" >&2; fi; exit $rc; }" (String.concat " " args);
+              "      cp _contract.json \"$out/contract.json\"";
+            ]
+      in
+      Printf.sprintf {|
+  %s = stdenv.mkDerivation {
+    name = "%s";
+    buildInputs = [ %s ];
+    buildCommand = ''
+      mkdir -p "$out"
+      cp -r ${%s}/* "$out/"
+      chmod -R u+w "$out"
+%s%s
+    '';
+  };
+|} name name (String.concat " " build_inputs) raw_drv_name (dep_export_lines post_deps) body
   in
+  let raw_pre_guard =
+    if not has_pre_drv then ""
+    else
+      Printf.sprintf {|      if [ -f "${%s}/class" ] && [ "$(cat "${%s}/class")" = "VError" ]; then
+        mkdir -p "$out"
+        cp -r ${%s}/* "$out/"
+        exit 0
+      fi
+      if [ -f "${%s}/warnings" ]; then
+        mkdir -p "$out"
+        cp "${%s}/warnings" "$out/warnings"
+      fi|} pre_drv_name pre_drv_name pre_drv_name pre_drv_name pre_drv_name
+  in
+  let raw_extra_inputs = if has_pre_drv then " " ^ pre_drv_name else "" in
+  let raw_na_env = if has_contracts then "    T_COLLECT_NA_COUNTS = \"1\";\n" else "" in
+  let target_drv_name = if has_contracts then raw_drv_name else name in
 
 
 
@@ -6514,8 +6569,8 @@ EOF
   let output = Printf.sprintf {|
   %s = stdenv.mkDerivation {
     name = "%s";
-    buildInputs = [ tBin %s ] ++ globalBuildInputs;
-    T_JPMML_STATSMODELS_JAR = "${tBin}/share/java/jpmml-statsmodels.jar";
+    buildInputs = [ tBin %s%s ] ++ globalBuildInputs;
+%s    T_JPMML_STATSMODELS_JAR = "${tBin}/share/java/jpmml-statsmodels.jar";
     T_JPMML_EVALUATOR_JAR = "${tBin}/share/java/jpmml-evaluator.jar";
     JULIA_COPY_STACKS = "1";
     MPLCONFIGDIR = ".";
@@ -6551,10 +6606,9 @@ EOF
 %s
       mkdir -p $out
       %s
-__TLANG_CONTRACT_POST__
     '';
   };
- |} name name deps_inputs ld_extra src_block env_var_block deps_nix_attrs deps_exports ext runtime_base_packages error_injection visualization_injection json_injection csv_injection ipc_injection parquet_injection pmml_injection onnx_injection pickle_injection imports_echo source_files hoisted_imports deps_script_lines quarto_read_node_substitutions assign_script_lines run_cmd
+ |} target_drv_name target_drv_name deps_inputs raw_extra_inputs raw_na_env ld_extra src_block env_var_block deps_nix_attrs deps_exports ext runtime_base_packages error_injection visualization_injection json_injection csv_injection ipc_injection parquet_injection pmml_injection onnx_injection pickle_injection imports_echo source_files hoisted_imports deps_script_lines quarto_read_node_substitutions assign_script_lines run_cmd
   in
   let replace_edge_literal ~from_end s needle repl =
     let n = String.length needle in
@@ -6575,50 +6629,50 @@ __TLANG_CONTRACT_POST__
     | Some i ->
         String.sub s 0 i ^ repl ^ String.sub s (i + n) (slen - i - n)
   in
-  let replace_contract_placeholders s =
-    let pre_repl = if contract_pre_block = "" then "" else "\n" ^ contract_pre_block in
-    let post_repl = if contract_post_block = "" then "" else "\n" ^ contract_post_block in
-    s
-    |> (fun x -> replace_edge_literal ~from_end:false x "\n__TLANG_CONTRACT_PRE__" pre_repl)
-    |> (fun x -> replace_edge_literal ~from_end:true x "\n__TLANG_CONTRACT_POST__" post_repl)
+  let replace_pre_guard s =
+    let repl = if raw_pre_guard = "" then "" else "\n" ^ raw_pre_guard in
+    replace_edge_literal ~from_end:false s "\n__TLANG_CONTRACT_PRE__" repl
   in
-  match flake_env_name with
-  | None -> replace_contract_placeholders output
-  | Some env ->
-      let prefix = env ^ "." in
-      (* Word-boundary-aware replacement to prevent e.g. "pkgs" matching
-         inside "rPackages". Uses a character-level scan because OCaml's
-         Str module lacks \b word-boundary support. The mutable ref is
-         local to this string scan and avoids the complexity of a
-         recursive index-tracking approach. *)
-      let replace_var v input =
-        let len_v = String.length v in
-        let len = String.length input in
-        let is_id_char c =
-          (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
-          || (c >= '0' && c <= '9') || c = '_' || c = '-'
-        in
-        let buf = Buffer.create len in
-        let i = ref 0 in
-        while !i < len do
-          if !i + len_v <= len && String.sub input !i len_v = v then
-            let preceded = !i > 0 && is_id_char input.[!i - 1] in
-            let followed = !i + len_v < len && is_id_char input.[!i + len_v] in
-            if preceded || followed then begin
+  let raw_output =
+    match flake_env_name with
+    | None -> replace_pre_guard output
+    | Some env ->
+        let prefix = env ^ "." in
+        (* Word-boundary-aware replacement to prevent e.g. "pkgs" matching
+           inside "rPackages". Uses a character-level scan because OCaml's
+           Str module lacks \b word-boundary support. The mutable ref is
+           local to this string scan and avoids the complexity of a
+           recursive index-tracking approach. *)
+        let replace_var v input =
+          let len_v = String.length v in
+          let len = String.length input in
+          let is_id_char c =
+            (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9') || c = '_' || c = '-'
+          in
+          let buf = Buffer.create len in
+          let i = ref 0 in
+          while !i < len do
+            if !i + len_v <= len && String.sub input !i len_v = v then
+              let preceded = !i > 0 && is_id_char input.[!i - 1] in
+              let followed = !i + len_v < len && is_id_char input.[!i + len_v] in
+              if preceded || followed then begin
+                Buffer.add_char buf input.[!i];
+                i := !i + 1
+              end else begin
+                Buffer.add_string buf (prefix ^ v);
+                i := !i + len_v
+              end
+            else begin
               Buffer.add_char buf input.[!i];
               i := !i + 1
-            end else begin
-              Buffer.add_string buf (prefix ^ v);
-              i := !i + len_v
             end
-          else begin
-            Buffer.add_char buf input.[!i];
-            i := !i + 1
-          end
-        done;
-        Buffer.contents buf
-      in
-      output |> replace_var "tBin" |> replace_var "r-env" |> replace_var "py-env"
-             |> replace_var "juliaPkg" |> replace_var "pkgs" |> replace_var "tlangJl"
-             |> replace_var "stdenv"
-             |> replace_contract_placeholders
+          done;
+          Buffer.contents buf
+        in
+        output |> replace_var "tBin" |> replace_var "r-env" |> replace_var "py-env"
+               |> replace_var "juliaPkg" |> replace_var "pkgs" |> replace_var "tlangJl"
+               |> replace_var "stdenv"
+               |> replace_pre_guard
+  in
+  pre_contract_drv ^ raw_output ^ verify_contract_drv
