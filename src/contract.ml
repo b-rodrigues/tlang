@@ -304,11 +304,6 @@ let check_entry_json (e : check_entry) : Yojson.Safe.t =
 let verification_has_failure (v : verification) =
   List.exists (fun e -> not e.chk_passed) v.ver_checks
 
-let status_of_verification (v : verification) =
-  if v.ver_checks = [] then "unverified"
-  else if verification_has_failure v then "fail"
-  else "pass"
-
 (* Value extraction from column_data *)
 type scalar =
   | SInt of int
@@ -409,21 +404,31 @@ let verify_table ~(authority : string) (c : contract) (tbl : Arrow_table.t) : ve
           end;
           if col.cc_unique then begin
             let seen = Hashtbl.create 16 in
-            let dup = ref None in
+            let dup_count = ref 0 in
+            let dup_samples = ref [] in
+            let dup_seen = Hashtbl.create 8 in
             Array.iter (fun s ->
-              if !dup = None && not (is_none s) then begin
+              if not (is_none s) then begin
                 let key = scalar_to_string s in
-                if Hashtbl.mem seen key then dup := Some key else Hashtbl.add seen key ()
+                if Hashtbl.mem seen key then begin
+                  incr dup_count;
+                  if not (Hashtbl.mem dup_seen key) && List.length !dup_samples < 5 then begin
+                    Hashtbl.add dup_seen key ();
+                    dup_samples := key :: !dup_samples
+                  end
+                end else
+                  Hashtbl.add seen key ()
               end) scalars;
-            match !dup with
-            | None ->
-                add ("column:" ^ col_label ^ ":unique") true
-                  (Printf.sprintf "Column `%s` values are unique." col_label)
-                  (Some "unique") (Some "unique")
-            | Some d ->
-                add ("column:" ^ col_label ^ ":unique") false
-                  (Printf.sprintf "Column `%s` contains duplicate value `%s`." col_label d)
-                  (Some "unique") (Some ("duplicate:" ^ d))
+            if !dup_count = 0 then
+              add ("column:" ^ col_label ^ ":unique") true
+                (Printf.sprintf "Column `%s` values are unique." col_label)
+                (Some "unique") (Some "unique")
+            else
+              let samples = String.concat ", " (List.rev !dup_samples) in
+              add ("column:" ^ col_label ^ ":unique") false
+                (Printf.sprintf "Column `%s` contains %d duplicate value(s) (samples: %s)."
+                   col_label !dup_count samples)
+                (Some "unique") (Some (Printf.sprintf "%d duplicate(s): %s" !dup_count samples))
           end;
           begin match col.cc_min, col.cc_max with
           | None, None -> ()
@@ -450,50 +455,64 @@ let verify_table ~(authority : string) (c : contract) (tbl : Arrow_table.t) : ve
                   (Printf.sprintf "Contract bounds for `%s` are only supported on numeric columns (int, double), got `%s`." col_label col.cc_type)
                   (Some "numeric column") (Some col.cc_type)
               else begin
-                let bad = ref None in
+                let bad_count = ref 0 in
+                let bad_samples = ref [] in
+                let record reason =
+                  incr bad_count;
+                  if List.length !bad_samples < 5 then
+                    bad_samples := reason :: !bad_samples
+                in
                 Array.iter (fun s ->
-                  if !bad = None then begin
-                    match scalar_to_float s with
-                    | None -> ()
-                    | Some v when Float.is_nan v ->
-                        bad := Some "value is NaN"
-                    | Some v ->
-                        (match col.cc_min with
-                         | Some lo when not (v >= lo) -> bad := Some (Printf.sprintf "value %g < min %g" v lo)
-                         | _ ->
-                             (match col.cc_max with
-                              | Some hi when not (v <= hi) -> bad := Some (Printf.sprintf "value %g > max %g" v hi)
-                              | _ -> ()))
-                  end) scalars;
-                (match !bad with
-                 | None ->
-                     add ("column:" ^ col_label ^ ":bounds") true
-                       (Printf.sprintf "Column `%s` respects declared bounds." col_label)
-                       (Some "within bounds") (Some "within bounds")
-                 | Some msg ->
-                     add ("column:" ^ col_label ^ ":bounds") false
-                       (Printf.sprintf "Column `%s` violates declared bounds: %s." col_label msg)
-                       (Some "within bounds") (Some msg))
+                  match scalar_to_float s with
+                  | None -> ()
+                  | Some v when Float.is_nan v ->
+                      record "value is NaN"
+                  | Some v ->
+                      (match col.cc_min with
+                       | Some lo when not (v >= lo) -> record (Printf.sprintf "value %g < min %g" v lo)
+                       | _ ->
+                           (match col.cc_max with
+                            | Some hi when not (v <= hi) -> record (Printf.sprintf "value %g > max %g" v hi)
+                            | _ -> ()))) scalars;
+                if !bad_count = 0 then
+                  add ("column:" ^ col_label ^ ":bounds") true
+                    (Printf.sprintf "Column `%s` respects declared bounds." col_label)
+                    (Some "within bounds") (Some "within bounds")
+                else
+                  let samples = String.concat ", " (List.rev !bad_samples) in
+                  add ("column:" ^ col_label ^ ":bounds") false
+                    (Printf.sprintf "Column `%s` has %d value(s) violating declared bounds (samples: %s)."
+                       col_label !bad_count samples)
+                    (Some "within bounds") (Some (Printf.sprintf "%d violation(s): %s" !bad_count samples))
               end
           end;
           begin match col.cc_in_set with
           | None -> ()
           | Some allowed ->
-              let invalid = ref None in
+              let invalid_count = ref 0 in
+              let invalid_samples = ref [] in
+              let invalid_seen = Hashtbl.create 8 in
               Array.iter (fun s ->
-                if !invalid = None && not (is_none s) then begin
+                if not (is_none s) then begin
                   let v = scalar_to_string s in
-                  if not (List.mem v allowed) then invalid := Some v
+                  if not (List.mem v allowed) then begin
+                    incr invalid_count;
+                    if not (Hashtbl.mem invalid_seen v) && List.length !invalid_samples < 5 then begin
+                      Hashtbl.add invalid_seen v ();
+                      invalid_samples := v :: !invalid_samples
+                    end
+                  end
                 end) scalars;
-              (match !invalid with
-               | None ->
-                   add ("column:" ^ col_label ^ ":in_set") true
-                     (Printf.sprintf "Column `%s` values are within the declared set." col_label)
-                     (Some (String.concat "," allowed)) (Some "within set")
-               | Some v ->
-                   add ("column:" ^ col_label ^ ":in_set") false
-                     (Printf.sprintf "Column `%s` contains value `%s` not in the declared set [%s]." col_label v (String.concat ", " allowed))
-                     (Some (String.concat "," allowed)) (Some v))
+              if !invalid_count = 0 then
+                add ("column:" ^ col_label ^ ":in_set") true
+                  (Printf.sprintf "Column `%s` values are within the declared set." col_label)
+                  (Some (String.concat "," allowed)) (Some "within set")
+              else
+                let samples = String.concat ", " (List.rev !invalid_samples) in
+                add ("column:" ^ col_label ^ ":in_set") false
+                  (Printf.sprintf "Column `%s` has %d value(s) not in the declared set [%s] (samples: %s)."
+                     col_label !invalid_count (String.concat ", " allowed) samples)
+                  (Some (String.concat "," allowed)) (Some (Printf.sprintf "%d invalid: %s" !invalid_count samples))
           end
     in
     List.iter verify_column c.c_columns;
@@ -742,11 +761,6 @@ let verification_json (v : verification) : Yojson.Safe.t =
     ("authority", `String v.ver_authority);
     ("checks", `List (List.map check_entry_json v.ver_checks));
   ]
-
-let checks_status (checks : check_entry list) =
-  if checks = [] then "unverified"
-  else if List.exists (fun e -> not e.chk_passed) checks then "fail"
-  else "pass"
 
 let evidence_to_json ~node ~(inputs : (string * contract * verification) list)
     ~out_contract ~(out_verification : verification option) ~(invariant_checks : check_entry list)

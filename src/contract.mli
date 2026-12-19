@@ -1,0 +1,64 @@
+(* src/contract.mli *)
+(* Public interface for node-level contracts, canonical JSON wire format,
+   static entailment checking, and T-owned tabular artifact verification. *)
+
+open Ast
+
+val policy_to_string : enforcement_policy -> string
+val policy_of_string : string -> (enforcement_policy, string) result
+
+val normalize_type : string -> (string, string) result
+val contract_type_matches : expected:string -> actual:string -> bool
+
+val column_to_json : column_contract -> Yojson.Safe.t
+val to_json : contract -> Yojson.Safe.t
+val to_string : contract -> string
+
+val of_json : Yojson.Safe.t -> (contract, string) result
+val of_string : string -> (contract, string) result
+
+val check_entailment : producer:contract -> consumer:contract -> string list
+
+type check_entry = {
+  chk_name : string;
+  chk_passed : bool;
+  chk_message : string;
+  chk_expected : string option;
+  chk_actual : string option;
+}
+
+type verification = {
+  ver_status : string;       (* "pass" | "fail" | "unverified" *)
+  ver_authority : string;    (* "t_verified" | "assumed" *)
+  ver_checks : check_entry list;
+}
+
+val check_entry_json : check_entry -> Yojson.Safe.t
+val verification_has_failure : verification -> bool
+
+val verify_table : authority:string -> contract -> Arrow_table.t -> verification
+val verify_invariants :
+  out_table:Arrow_table.t ->
+  dep_tables:(string * Arrow_table.t) list ->
+  contract ->
+  check_entry list
+
+val detect_format : string -> (string, string) result
+val load_json_table : string -> (Arrow_table.t, string) result
+val load_artifact : ?format:string -> string -> (Arrow_table.t, string) result
+
+val evidence_to_json :
+  node:string ->
+  inputs:(string * contract * verification) list ->
+  out_contract:contract option ->
+  out_verification:verification option ->
+  invariant_checks:check_entry list ->
+  policy:enforcement_policy ->
+  Yojson.Safe.t
+
+val verify_contract_against_artifact :
+  authority:string ->
+  contract ->
+  format:string ->
+  artifact:string ->
+  (verification * Arrow_table.t option, string) result

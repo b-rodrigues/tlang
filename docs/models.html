@@ -41,25 +41,20 @@
 <h1 id="statistical-models-tidy-output">Statistical Models &amp; Tidy
 Output</h1>
 <blockquote>
-<p>[!IMPORTANT] <strong>Native Support Note</strong>:
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>T</mi><annotation encoding="application/x-tex">T</annotation></semantics></math>
-provides native implementations for Linear Models (<code>lm</code>) and
-PMML-imported <strong>Decision Trees</strong> and <strong>Random
-Forests</strong>. For other advanced modeling (GLMs, Mixed Models,
-Machine Learning),
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>T</mi><annotation encoding="application/x-tex">T</annotation></semantics></math>
-uses a polyglot approach where models are trained in R, Python, or Julia
-nodes and exchanged through PMML or ONNX.</p>
+<p>[!IMPORTANT] <strong>Native Support Note</strong>: T provides native
+implementations for Linear Models (<code>lm</code>) and PMML-imported
+<strong>Decision Trees</strong> and <strong>Random Forests</strong>. For
+other advanced modeling (GLMs, Mixed Models, Machine Learning), T uses a
+polyglot approach where models are trained in R, Python, or Julia nodes
+and exchanged through PMML or ONNX.</p>
 </blockquote>
-<p><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>T</mi><annotation encoding="application/x-tex">T</annotation></semantics></math>
-treats models as first-class objects that can be summarized and
+<p>T treats models as first-class objects that can be summarized and
 evaluated regardless of which runtime created them.</p>
 <h2 id="fitting-models">Fitting Models</h2>
 <h3 id="lm-linear-regression-native"><code>lm()</code> — Linear
 Regression (Native)</h3>
-<p>Fits an Ordinary Least Squares (OLS) model. Following
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>T</mi><annotation encoding="application/x-tex">T</annotation></semantics></math>’s
-“Data First” philosophy, the dataset is the first argument.</p>
+<p>Fits an Ordinary Least Squares (OLS) model. Following T’s “Data
+First” philosophy, the dataset is the first argument.</p>
 <pre class="t"><code>-- Positional: data, then formula
 model = lm(mtcars, mpg ~ wt + hp)
 
@@ -67,10 +62,9 @@ model = lm(mtcars, mpg ~ wt + hp)
 model = lm(data = mtcars, formula = mpg ~ wt + hp)</code></pre>
 <h3 id="advanced-modeling-polyglot">Advanced Modeling (Polyglot)</h3>
 <p>To fit models beyond simple OLS, use <code>R</code>,
-<code>Python</code>, or <code>Julia</code> nodes within a
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>T</mi><annotation encoding="application/x-tex">T</annotation></semantics></math>
-pipeline. These nodes can serialize model artifacts through PMML or ONNX
-depending on the scoring path you want.</p>
+<code>Python</code>, or <code>Julia</code> nodes within a T pipeline.
+These nodes can serialize model artifacts through PMML or ONNX depending
+on the scoring path you want.</p>
 <h4 id="example-logistic-regression-in-r">Example: Logistic Regression
 in R</h4>
 <pre class="t"><code>p = pipeline {
@@ -100,10 +94,9 @@ build_pipeline(p)
 model = read_node(&quot;model_node&quot;)</code></pre>
 <h4 id="example-neural-network-in-julia-flux">Example: Neural Network in
 Julia (Flux)</h4>
-<p>Julia nodes are particularly powerful for deep learning.
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>T</mi><annotation encoding="application/x-tex">T</annotation></semantics></math>
-handles Julia’s “World Age” issues automatically, allowing you to train
-complex Flux models and export them as ONNX artifacts.</p>
+<p>Julia nodes are particularly powerful for deep learning. T handles
+Julia’s “World Age” issues automatically, allowing you to train complex
+Flux models and export them as ONNX artifacts.</p>
 <pre class="t"><code>p = pipeline {
     model_node = jln(
         command = &lt;{
@@ -123,16 +116,14 @@ predict(new_data, model) -- Native ONNX scoring in T</code></pre>
 Diagnostics</h2>
 <blockquote>
 <p>[!TIP] <strong>Native Convenience</strong>: All model inspection and
-diagnostic functions are implemented natively in
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>T</mi><annotation encoding="application/x-tex">T</annotation></semantics></math>.
-This means that even if a model was originally trained in R or Python
-(and imported via PMML), you can perform summaries, calculate residuals,
-and run hypothesis tests <strong>without</strong> needing an active R or
-Python environment. This approach provides significant speed advantages
-and simplifies high-performance pipelines.</p>
+diagnostic functions are implemented natively in T. This means that even
+if a model was originally trained in R or Python (and imported via
+PMML), you can perform summaries, calculate residuals, and run
+hypothesis tests <strong>without</strong> needing an active R or Python
+environment. This approach provides significant speed advantages and
+simplifies high-performance pipelines.</p>
 </blockquote>
-<p><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>T</mi><annotation encoding="application/x-tex">T</annotation></semantics></math>
-adopts the <code>broom</code> philosophy: model outputs should be
+<p>T adopts the <code>broom</code> philosophy: model outputs should be
 DataFrames or Tidy Dictionaries.</p>
 <h3 id="summarymodel"><code>summary(model)</code></h3>
 <p>Returns a tidy representation of coefficients. It returns a
@@ -198,20 +189,17 @@ regressions, or Bayesian Markov chains) stored in native formats
 <code>summary()</code> or <code>fit_stats()</code>, inspecting foreign
 models traditionally required starting the foreign runtime and
 deserializing large artifacts into memory.</p>
-<p>To eliminate this overhead at inspection time,
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>T</mi><annotation encoding="application/x-tex">T</annotation></semantics></math>
-provides <strong>read-time foreign metadata introspection</strong>:</p>
+<p>To eliminate this overhead at inspection time, T provides
+<strong>read-time foreign metadata introspection</strong>:</p>
 <ol type="1">
 <li><strong>Automatic sidecar generation</strong>: During Nix derivation
-execution in the sandbox,
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>T</mi><annotation encoding="application/x-tex">T</annotation></semantics></math>’s
-runtime emitters (<code>r_save_meta</code>, <code>py_save_meta</code>,
+execution in the sandbox, T’s runtime emitters
+(<code>r_save_meta</code>, <code>py_save_meta</code>,
 <code>jl_save_meta</code>) inspect the returned object and write an
 uncompressed JSON metadata sidecar (<code>$out/meta</code>) alongside
 the artifact.</li>
-<li><strong>Instant access</strong>: In
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>T</mi><annotation encoding="application/x-tex">T</annotation></semantics></math>,
-calling <code>explain(p.node_name)</code> exposes this sidecar under
+<li><strong>Instant access</strong>: In T, calling
+<code>explain(p.node_name)</code> exposes this sidecar under
 <code>.foreign_meta</code>. It can be queried in milliseconds without
 loading the artifact or initializing R, Python, or Julia.</li>
 <li><strong>CLI &amp; Agent inspection</strong>: From the shell,
@@ -507,48 +495,43 @@ square DataFrame.</p>
 <hr />
 <h2 id="prediction">Prediction</h2>
 <p>The <code>predict(data, model)</code> function performs vectorized
-predictions natively in
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>T</mi><annotation encoding="application/x-tex">T</annotation></semantics></math>
-for native, PMML-backed, and ONNX-backed models.</p>
+predictions natively in T for native, PMML-backed, and ONNX-backed
+models.</p>
 <pre class="t"><code>-- Fast, native evaluation in T
 -- Even if the model was trained in R or Python (and imported via PMML)
 preds = predict(new_data, model)</code></pre>
-<p><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>T</mi><annotation encoding="application/x-tex">T</annotation></semantics></math>
-supports various link functions for GLMs (imported via PMML), including
-<strong>Logit</strong>, <strong>Probit</strong>, <strong>Log</strong>,
-<strong>Inverse</strong>, and <strong>Cloglog</strong>.</p>
+<p>T supports various link functions for GLMs (imported via PMML),
+including <strong>Logit</strong>, <strong>Probit</strong>,
+<strong>Log</strong>, <strong>Inverse</strong>, and
+<strong>Cloglog</strong>.</p>
 <blockquote>
-<p><strong>PMML Trees &amp; Boosting</strong>:
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>T</mi><annotation encoding="application/x-tex">T</annotation></semantics></math>
-can now evaluate PMML-imported <strong>Decision Trees</strong>,
-<strong>Random Forests</strong>, and <strong>XGBoost (GBTree)</strong>
-models natively (no external runtime). This includes PMML exports from
+<p><strong>PMML Trees &amp; Boosting</strong>: T can now evaluate
+PMML-imported <strong>Decision Trees</strong>, <strong>Random
+Forests</strong>, and <strong>XGBoost (GBTree)</strong> models natively
+(no external runtime). This includes PMML exports from
 <strong>scikit-learn</strong> via <code>sklearn2pmml</code>. Use
 <code>t_read_pmml()</code> to load the model and
 <code>predict(df, model)</code> to score new data.</p>
 </blockquote>
 <blockquote>
-<p><strong>ONNX Native Inference</strong>:
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>T</mi><annotation encoding="application/x-tex">T</annotation></semantics></math>
-can run ONNX models natively through ONNX Runtime using
-<code>t_read_onnx()</code> plus <code>predict(df, model)</code>. The
-current implementation supports single-input/single-output models and
-expects the selected numeric feature columns to match the model input
-width.</p>
+<p><strong>ONNX Native Inference</strong>: T can run ONNX models
+natively through ONNX Runtime using <code>t_read_onnx()</code> plus
+<code>predict(df, model)</code>. The current implementation supports
+single-input/single-output models and expects the selected numeric
+feature columns to match the model input width.</p>
 </blockquote>
 <hr />
 <h2 id="model-interchange-pmml-and-onnx">Model Interchange: PMML and
 ONNX</h2>
 <h3 id="why-pmml">Why PMML?</h3>
 <p>The <strong>Predictive Model Markup Language (PMML)</strong> is the
-bridge between
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>T</mi><annotation encoding="application/x-tex">T</annotation></semantics></math>
-and other runtimes when you want T-native scoring. It allows: 1.
-<strong>R Integration</strong>: Using any R model that has a PMML
-exporter (e.g. <code>stats::glm</code>, <code>survival::coxph</code>).
-2. <strong>Python Integration</strong>: Using <code>scikit-learn</code>
-or <code>statsmodels</code>. 3. <strong>Reproducibility</strong>: Models
-persist independently of the original runtime code.</p>
+bridge between T and other runtimes when you want T-native scoring. It
+allows: 1. <strong>R Integration</strong>: Using any R model that has a
+PMML exporter (e.g. <code>stats::glm</code>,
+<code>survival::coxph</code>). 2. <strong>Python Integration</strong>:
+Using <code>scikit-learn</code> or <code>statsmodels</code>. 3.
+<strong>Reproducibility</strong>: Models persist independently of the
+original runtime code.</p>
 <h3 id="why-onnx">Why ONNX?</h3>
 <p><strong>ONNX</strong> is the preferred interchange format when you
 want broad ML model coverage or faster native inference through ONNX
@@ -570,23 +553,19 @@ cannot represent well.</p>
 evaluator. Use <code>^onnx</code> when you want a portable model
 artifact with native ONNX Runtime inference in T or cross-runtime
 execution in Python or Julia (R nodes cannot run ONNX artifacts for the
-reason above).
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>T</mi><annotation encoding="application/x-tex">T</annotation></semantics></math>
-ensures that ONNX models trained in Python (Scikit-Learn) or Julia
-(Flux) produce consistent results when evaluated natively in
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>T</mi><annotation encoding="application/x-tex">T</annotation></semantics></math>.</p>
+reason above). T ensures that ONNX models trained in Python
+(Scikit-Learn) or Julia (Flux) produce consistent results when evaluated
+natively in T.</p>
 <blockquote>
 <p>[!NOTE] <strong>Julia World Age</strong>: When using Julia libraries
-that generate code at runtime (like Flux or Zygote),
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>T</mi><annotation encoding="application/x-tex">T</annotation></semantics></math>
-automatically wraps execution in <code>Base.invokelatest</code> to
-prevent “World Age” errors. This makes Julia nodes as robust as Python
-or R nodes for complex modeling tasks.</p>
+that generate code at runtime (like Flux or Zygote), T automatically
+wraps execution in <code>Base.invokelatest</code> to prevent “World Age”
+errors. This makes Julia nodes as robust as Python or R nodes for
+complex modeling tasks.</p>
 </blockquote>
 <h3 id="cross-runtime-consistency">Cross-Runtime Consistency</h3>
-<p><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>T</mi><annotation encoding="application/x-tex">T</annotation></semantics></math>’s
-statistical evaluator is verified against R’s reference implementation.
-Results match R’s <code>broom::tidy()</code> and
+<p>T’s statistical evaluator is verified against R’s reference
+implementation. Results match R’s <code>broom::tidy()</code> and
 <code>stats::predict()</code> exactly.</p>
 <hr />
 <h2 id="comparison-with-rs-broom-package">Comparison with R’s broom

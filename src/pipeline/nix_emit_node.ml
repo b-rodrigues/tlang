@@ -555,7 +555,7 @@ let emit_node (name, expr) deps all_pipeline_node_names import_lines runtime ser
               "      if [ -f \"$out/class\" ] && [ \"$(cat \"$out/class\")\" = \"VError\" ]; then cp _contract_pre_evidence.json \"$out/evidence.json\"; cp _contract.json \"$out/contract.json\"; exit 0; fi";
             ]
       in
-      String.concat "\n" (writes @ pre_verify)
+      String.concat "\n" ("      export T_COLLECT_NA_COUNTS=1" :: writes @ pre_verify)
   in
   let contract_post_block =
     if not has_contracts then ""
@@ -1394,8 +1394,17 @@ def py_is_error(obj):
 def py_write_warnings(warnings_list, path):
     cleaned = [str(w.message if hasattr(w, "message") else w) for w in warnings_list]
     if cleaned:
+        existing = []
+        if os.path.exists(path):
+            try:
+                with open(path, "r") as f:
+                    prev = json.load(f)
+                if isinstance(prev, list):
+                    existing = prev
+            except Exception:
+                existing = []
         with open(path, "w") as f:
-            json.dump(cleaned, f)
+            json.dump(existing + cleaned, f)
 |} in
 
   let t_error_r_code = {|
@@ -1425,7 +1434,12 @@ r_is_error <- function(obj) {
 
 r_write_warnings <- function(warns, path) {
   if (length(warns) > 0) {
-    jsonlite::write_json(as.character(warns), path)
+    existing <- list()
+    if (file.exists(path)) {
+      prev <- tryCatch(jsonlite::fromJSON(path, simplifyVector = FALSE), error = function(e) NULL)
+      if (is.list(prev)) existing <- prev
+    }
+    jsonlite::write_json(c(existing, as.list(as.character(warns))), path, auto_unbox = TRUE)
   }
 }
 |} in
@@ -1501,8 +1515,18 @@ end
 function jl_write_warnings(warnings_list, path)
     cleaned = [string(w) for w in warnings_list if !isempty(strip(string(w)))]
     if !isempty(cleaned)
+        existing = Any[]
+        if isfile(path)
+            try
+                prev = JSON.parsefile(path)
+                if prev isa AbstractVector
+                    existing = collect(Any, prev)
+                end
+            catch
+            end
+        end
         open(path, "w") do f
-            JSON.print(f, cleaned)
+            JSON.print(f, vcat(existing, cleaned))
         end
     end
 end
@@ -1798,7 +1822,9 @@ r_save_meta <- function(object, path) {
           else "string"
         }, character(1))
         meta$dtypes <- as.list(dts)
-        meta$na_counts <- as.list(vapply(object, function(cl) as.integer(sum(is.na(cl))), integer(1)))
+        if (identical(Sys.getenv("T_COLLECT_NA_COUNTS"), "1")) {
+          meta$na_counts <- as.list(vapply(object, function(cl) as.integer(sum(is.na(cl))), integer(1)))
+        }
       }
     } else if (inherits(object, "table")) {
       meta$kind <- "table"
@@ -3543,23 +3569,25 @@ def _tlang_df_meta(obj, meta):
         if dtypes is None or len(dtypes) != len(cols):
             dtypes = ["string"] * len(cols)
         meta["dtypes"] = dtypes
-        nas = None
-        try:
-            sums = obj.isna().sum()
-            if hasattr(sums, "tolist"):
-                nas = [int(x) for x in sums.tolist()]
-            elif isinstance(sums, dict):
-                nas = [int(sums[c]) for c in list(obj.columns)]
-        except Exception:
+        import os as _tlang_os
+        if _tlang_os.environ.get("T_COLLECT_NA_COUNTS") == "1":
+            nas = None
             try:
-                nc = obj.null_count()
-                if hasattr(nc, "row"):
-                    nas = [int(x) for x in nc.row(0)]
+                sums = obj.isna().sum()
+                if hasattr(sums, "tolist"):
+                    nas = [int(x) for x in sums.tolist()]
+                elif isinstance(sums, dict):
+                    nas = [int(sums[c]) for c in list(obj.columns)]
             except Exception:
-                nas = None
-        if nas is None or len(nas) != len(cols):
-            nas = [0] * len(cols)
-        meta["na_counts"] = nas
+                try:
+                    nc = obj.null_count()
+                    if hasattr(nc, "row"):
+                        nas = [int(x) for x in nc.row(0)]
+                except Exception:
+                    nas = None
+            if nas is None or len(nas) != len(cols):
+                nas = [0] * len(cols)
+            meta["na_counts"] = nas
     except Exception:
         pass
 
@@ -3597,7 +3625,9 @@ def py_save_meta(obj, path):
             try:
                 meta["columns"] = [str(c) for c in list(obj.column_names)]
                 meta["dtypes"] = [_tlang_norm_dtype(obj.schema.field(c).type) for c in list(obj.column_names)]
-                meta["na_counts"] = [int(obj.column(i).null_count) for i in range(len(obj.column_names))]
+                import os as _tlang_os2
+                if _tlang_os2.environ.get("T_COLLECT_NA_COUNTS") == "1":
+                    meta["na_counts"] = [int(obj.column(i).null_count) for i in range(len(obj.column_names))]
             except Exception:
                 pass
         elif mod.startswith("polars") and cls.__name__ == "LazyFrame":
@@ -5010,7 +5040,9 @@ function jl_save_meta(obj, path)
                     end
                 end
                 meta["dtypes"] = [norm_dt(eltype(obj[!, c])) for c in nms]
-                meta["na_counts"] = [Int(count(ismissing, obj[!, c])) for c in nms]
+                if get(ENV, "T_COLLECT_NA_COUNTS", "") == "1"
+                    meta["na_counts"] = [Int(count(ismissing, obj[!, c])) for c in nms]
+                end
             catch
             end
         elseif iscat

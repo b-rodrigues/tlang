@@ -2028,9 +2028,21 @@ let () =
         ]
       in
       let class_path = artifact_sibling art_path "class" in
+      let meta_path = artifact_sibling art_path "meta" in
+      let err_meta =
+        `Assoc [
+          ("kind", `String "error");
+          ("error", `String "ContractError");
+          ("policy", `String "soft");
+          ("node", `String node);
+        ]
+      in
       match write_text_file art_path (Yojson.Safe.pretty_to_string err_json ^ "\n") with
       | Error msg -> Error msg
-      | Ok () -> write_text_file class_path "VError"
+      | Ok () ->
+          (match write_text_file class_path "VError" with
+           | Error msg -> Error msg
+           | Ok () -> write_text_file meta_path (Yojson.Safe.to_string err_meta))
     in
     let append_warnings art_path ~messages =
       let warnings_path = artifact_sibling art_path "warnings" in

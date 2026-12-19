@@ -4,6 +4,7 @@ open Ast
 --# Declarative column contract
 --#
 --# Builds a column contract used inside `contract(columns = [...])`.
+--# Shadowable: if a user variable or function named `col` is in scope, that binding takes priority.
 --#
 --# @name col
 --# @param type :: String Normalized column type: "int", "double", "string", "bool", "date", or "datetime".
@@ -17,6 +18,59 @@ open Ast
 --#   col("int", na_allowed = false, min = 0)
 --# @family pipeline
 --# @seealso contract
+--# @export
+*)
+
+(*
+--# Build a node-level data contract
+--#
+--# Declares column guarantees and relational invariants for pipeline nodes,
+--# attached via `out_contract` or `in_contract`. Shadowable: if a user binding
+--# named `contract` is in scope, that binding takes priority.
+--#
+--# @name contract
+--# @param columns :: List = [] Named `col(...)` specifications.
+--# @param invariants :: List = [] Relational invariants (`row_count_preserved`, `keys_subset_of`).
+--# @param policy :: String = "strict" Enforcement policy: "strict", "soft", "warn", or "assume".
+--# @param name :: String = NA Optional contract name recorded in evidence.
+--# @return :: Contract The contract value.
+--# @example
+--#   contract(columns = [age: col("int", na_allowed = false, min = 0)], policy = "strict")
+--# @family pipeline
+--# @seealso col, contract_to_json, contract_check
+--# @export
+*)
+
+(*
+--# Row-count preservation invariant
+--#
+--# Relational invariant for `contract(invariants = [...])` requiring the node output
+--# to have the same number of rows as an upstream dependency artifact.
+--#
+--# @name row_count_preserved
+--# @param from :: Symbol = NA Direct upstream dependency node name (defaults to first dependency).
+--# @return :: ContractInvariant Declarative invariant entry inside `contract(...)`.
+--# @example
+--#   contract(invariants = [row_count_preserved(from = raw)])
+--# @family pipeline
+--# @seealso contract, keys_subset_of
+--# @export
+*)
+
+(*
+--# Key subset invariant
+--#
+--# Relational invariant for `contract(invariants = [...])` requiring all non-NA values
+--# of a column in the node output to appear in the matching column of an upstream dependency.
+--#
+--# @name keys_subset_of
+--# @param from :: Symbol = NA Direct upstream dependency node name (defaults to first dependency).
+--# @param col :: String Column name to check.
+--# @return :: ContractInvariant Declarative invariant entry inside `contract(...)`.
+--# @example
+--#   contract(invariants = [keys_subset_of(from = raw, col = "id")])
+--# @family pipeline
+--# @seealso contract, row_count_preserved
 --# @export
 *)
 

@@ -600,6 +600,36 @@ let run_tests pass_count fail_count failures _eval_string eval_string_env test t
        d.diag_error_class = Diagnostics.Contract_mismatch
        && has_sub d.diag_message "in_contract") diags_in_inv);
 
+  (* ---- Follow-up regressions: counts+samples, gated na_counts, warning append ---- *)
+  let tbl_multi_bad = Arrow_table.create [
+    ("id", Arrow_table.IntColumn [| Some 1; Some 1; Some 1; Some 99; Some 100 |]);
+    ("grp", Arrow_table.StringColumn [| Some "bad1"; Some "bad2"; Some "bad1"; Some "low"; Some "high" |]);
+  ] 5 in
+  let v_multi = Contract.verify_table ~authority:"t_verified" nullable_rules tbl_multi_bad in
+  check "unique failure reports count and sample"
+    (List.exists (fun chk ->
+       chk.Contract.chk_name = "column:id:unique"
+       && has_sub chk.chk_message "2 duplicate"
+       && has_sub chk.chk_message "samples: 1") v_multi.ver_checks);
+  check "bounds failure reports count and samples"
+    (List.exists (fun chk ->
+       chk.Contract.chk_name = "column:id:bounds"
+       && has_sub chk.chk_message "2 value(s)"
+       && has_sub chk.chk_message "99") v_multi.ver_checks);
+  check "in_set failure reports count and samples"
+    (List.exists (fun chk ->
+       chk.Contract.chk_name = "column:grp:in_set"
+       && has_sub chk.chk_message "3 value(s)"
+       && has_sub chk.chk_message "bad1, bad2") v_multi.ver_checks);
+  check "contracted node exports T_COLLECT_NA_COUNTS=1"
+    (has_sub emitted_both "export T_COLLECT_NA_COUNTS=1");
+  check "uncontracted node does not export T_COLLECT_NA_COUNTS=1"
+    (not (has_sub emitted_plain "T_COLLECT_NA_COUNTS=1"));
+  check "python warnings writer preserves existing warnings"
+    (has_sub emitted_py "existing + cleaned");
+  check "julia warnings writer preserves existing warnings"
+    (has_sub emitted_jl "vcat(existing, cleaned)");
+
   (* Test helpers supplied by test_runner are intentionally exercised through env. *)
   let _ = eval_string_env in
   let _ = test in

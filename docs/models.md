@@ -1,14 +1,14 @@
 # Statistical Models & Tidy Output
 
 > [!IMPORTANT]
-> **Native Support Note**: $T$ provides native implementations for Linear Models (`lm`) and PMML-imported **Decision Trees** and **Random Forests**. For other advanced modeling (GLMs, Mixed Models, Machine Learning), $T$ uses a polyglot approach where models are trained in R, Python, or Julia nodes and exchanged through PMML or ONNX.
+> **Native Support Note**: T provides native implementations for Linear Models (`lm`) and PMML-imported **Decision Trees** and **Random Forests**. For other advanced modeling (GLMs, Mixed Models, Machine Learning), T uses a polyglot approach where models are trained in R, Python, or Julia nodes and exchanged through PMML or ONNX.
 
-$T$ treats models as first-class objects that can be summarized and evaluated regardless of which runtime created them.
+T treats models as first-class objects that can be summarized and evaluated regardless of which runtime created them.
 
 ## Fitting Models
 
 ### `lm()` — Linear Regression (Native)
-Fits an Ordinary Least Squares (OLS) model. Following $T$'s "Data First" philosophy, the dataset is the first argument.
+Fits an Ordinary Least Squares (OLS) model. Following T's "Data First" philosophy, the dataset is the first argument.
 
 ```t
 -- Positional: data, then formula
@@ -19,7 +19,7 @@ model = lm(data = mtcars, formula = mpg ~ wt + hp)
 ```
 
 ### Advanced Modeling (Polyglot)
-To fit models beyond simple OLS, use `R`, `Python`, or `Julia` nodes within a $T$ pipeline. These nodes can serialize model artifacts through PMML or ONNX depending on the scoring path you want.
+To fit models beyond simple OLS, use `R`, `Python`, or `Julia` nodes within a T pipeline. These nodes can serialize model artifacts through PMML or ONNX depending on the scoring path you want.
 
 #### Example: Logistic Regression in R
 ```t
@@ -53,7 +53,7 @@ model = read_node("model_node")
 ```
 
 #### Example: Neural Network in Julia (Flux)
-Julia nodes are particularly powerful for deep learning. $T$ handles Julia's "World Age" issues automatically, allowing you to train complex Flux models and export them as ONNX artifacts.
+Julia nodes are particularly powerful for deep learning. T handles Julia's "World Age" issues automatically, allowing you to train complex Flux models and export them as ONNX artifacts.
 
 ```t
 p = pipeline {
@@ -77,9 +77,9 @@ predict(new_data, model) -- Native ONNX scoring in T
 ## Model Inspection & Diagnostics
 
 > [!TIP]
-> **Native Convenience**: All model inspection and diagnostic functions are implemented natively in $T$. This means that even if a model was originally trained in R or Python (and imported via PMML), you can perform summaries, calculate residuals, and run hypothesis tests **without** needing an active R or Python environment. This approach provides significant speed advantages and simplifies high-performance pipelines.
+> **Native Convenience**: All model inspection and diagnostic functions are implemented natively in T. This means that even if a model was originally trained in R or Python (and imported via PMML), you can perform summaries, calculate residuals, and run hypothesis tests **without** needing an active R or Python environment. This approach provides significant speed advantages and simplifies high-performance pipelines.
 
-$T$ adopts the `broom` philosophy: model outputs should be DataFrames or Tidy Dictionaries.
+T adopts the `broom` philosophy: model outputs should be DataFrames or Tidy Dictionaries.
 
 ### `summary(model)`
 Returns a tidy representation of coefficients. It returns a `Dict` where the tidy `DataFrame` is in `_tidy_df`.
@@ -153,10 +153,10 @@ In polyglot pipelines, nodes frequently train models using **R**, **Python**, or
 
 While native T models can be passed directly to `summary()` or `fit_stats()`, inspecting foreign models traditionally required starting the foreign runtime and deserializing large artifacts into memory.
 
-To eliminate this overhead at inspection time, $T$ provides **read-time foreign metadata introspection**:
+To eliminate this overhead at inspection time, T provides **read-time foreign metadata introspection**:
 
-1. **Automatic sidecar generation**: During Nix derivation execution in the sandbox, $T$'s runtime emitters (`r_save_meta`, `py_save_meta`, `jl_save_meta`) inspect the returned object and write an uncompressed JSON metadata sidecar (`$out/meta`) alongside the artifact.
-2. **Instant access**: In $T$, calling `explain(p.node_name)` exposes this sidecar under `.foreign_meta`. It can be queried in milliseconds without loading the artifact or initializing R, Python, or Julia.
+1. **Automatic sidecar generation**: During Nix derivation execution in the sandbox, T's runtime emitters (`r_save_meta`, `py_save_meta`, `jl_save_meta`) inspect the returned object and write an uncompressed JSON metadata sidecar (`$out/meta`) alongside the artifact.
+2. **Instant access**: In T, calling `explain(p.node_name)` exposes this sidecar under `.foreign_meta`. It can be queried in milliseconds without loading the artifact or initializing R, Python, or Julia.
 3. **CLI & Agent inspection**: From the shell, `t explain --node p.node_name` (and `t explain --json --node p.node_name`) prints the metadata and DAG lineage.
 
 #### Supported Metadata Fields
@@ -299,7 +299,7 @@ v = vcov(model)
 
 ## Prediction
 
-The `predict(data, model)` function performs vectorized predictions natively in $T$ for native, PMML-backed, and ONNX-backed models.
+The `predict(data, model)` function performs vectorized predictions natively in T for native, PMML-backed, and ONNX-backed models.
 
 ```t
 -- Fast, native evaluation in T
@@ -307,18 +307,18 @@ The `predict(data, model)` function performs vectorized predictions natively in 
 preds = predict(new_data, model)
 ```
 
-$T$ supports various link functions for GLMs (imported via PMML), including **Logit**, **Probit**, **Log**, **Inverse**, and **Cloglog**.
+T supports various link functions for GLMs (imported via PMML), including **Logit**, **Probit**, **Log**, **Inverse**, and **Cloglog**.
 
-> **PMML Trees & Boosting**: $T$ can now evaluate PMML-imported **Decision Trees**, **Random Forests**, and **XGBoost (GBTree)** models natively (no external runtime). This includes PMML exports from **scikit-learn** via `sklearn2pmml`. Use `t_read_pmml()` to load the model and `predict(df, model)` to score new data.
+> **PMML Trees & Boosting**: T can now evaluate PMML-imported **Decision Trees**, **Random Forests**, and **XGBoost (GBTree)** models natively (no external runtime). This includes PMML exports from **scikit-learn** via `sklearn2pmml`. Use `t_read_pmml()` to load the model and `predict(df, model)` to score new data.
 
-> **ONNX Native Inference**: $T$ can run ONNX models natively through ONNX Runtime using `t_read_onnx()` plus `predict(df, model)`. The current implementation supports single-input/single-output models and expects the selected numeric feature columns to match the model input width.
+> **ONNX Native Inference**: T can run ONNX models natively through ONNX Runtime using `t_read_onnx()` plus `predict(df, model)`. The current implementation supports single-input/single-output models and expects the selected numeric feature columns to match the model input width.
 
 ---
 
 ## Model Interchange: PMML and ONNX
 
 ### Why PMML?
-The **Predictive Model Markup Language (PMML)** is the bridge between $T$ and other runtimes when you want T-native scoring. It allows:
+The **Predictive Model Markup Language (PMML)** is the bridge between T and other runtimes when you want T-native scoring. It allows:
 1. **R Integration**: Using any R model that has a PMML exporter (e.g. `stats::glm`, `survival::coxph`).
 2. **Python Integration**: Using `scikit-learn` or `statsmodels`.
 3. **Reproducibility**: Models persist independently of the original runtime code.
@@ -330,13 +330,13 @@ The **Predictive Model Markup Language (PMML)** is the bridge between $T$ and ot
 3. **R/Python/Julia Runtime Loading**: Reading models via the `onnx` R package, Python `onnxruntime`, or Julia `ONNXRunTime`. Note: the R `onnx` package needs Python through `reticulate`, which T's Nix R nodes do not ship — R-side ONNX reading and scoring fails there, so use Python directly (`onnxruntime`) or T-native scoring (`t_read_onnx` plus `predict`) instead.
 4. **Broader Coverage**: Neural-network and non-PMML model families that PMML cannot represent well.
 
-Use `^pmml` when you want T's hand-written classical-model evaluator. Use `^onnx` when you want a portable model artifact with native ONNX Runtime inference in T or cross-runtime execution in Python or Julia (R nodes cannot run ONNX artifacts for the reason above). $T$ ensures that ONNX models trained in Python (Scikit-Learn) or Julia (Flux) produce consistent results when evaluated natively in $T$.
+Use `^pmml` when you want T's hand-written classical-model evaluator. Use `^onnx` when you want a portable model artifact with native ONNX Runtime inference in T or cross-runtime execution in Python or Julia (R nodes cannot run ONNX artifacts for the reason above). T ensures that ONNX models trained in Python (Scikit-Learn) or Julia (Flux) produce consistent results when evaluated natively in T.
 
 > [!NOTE]
-> **Julia World Age**: When using Julia libraries that generate code at runtime (like Flux or Zygote), $T$ automatically wraps execution in `Base.invokelatest` to prevent "World Age" errors. This makes Julia nodes as robust as Python or R nodes for complex modeling tasks.
+> **Julia World Age**: When using Julia libraries that generate code at runtime (like Flux or Zygote), T automatically wraps execution in `Base.invokelatest` to prevent "World Age" errors. This makes Julia nodes as robust as Python or R nodes for complex modeling tasks.
 
 ### Cross-Runtime Consistency
-$T$'s statistical evaluator is verified against R's reference implementation. Results match R's `broom::tidy()` and `stats::predict()` exactly.
+T's statistical evaluator is verified against R's reference implementation. Results match R's `broom::tidy()` and `stats::predict()` exactly.
 
 ---
 
