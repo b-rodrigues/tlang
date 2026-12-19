@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.57.0] - Current dev version
 
 ### New features
 
@@ -19,11 +19,6 @@
 - **Contract checking accuracy**: Enforced `producer ⊆ consumer` for `in_set` entailment, preserved JSON integers as `int` rather than coercing to `double`, rejected `NaN` values and non-finite/non-numeric `min`/`max` bounds, preserved existing node `VError` artifacts during post-step verification, and stopped user bindings named `col`/`contract` from being shadowed by the special forms.
 - **Nix and foreign metadata hygiene**: Escaped embedded contract JSON for Nix indented strings (`${...}` and `'`), kept custom-flake variable rewriting out of contract JSON, ran the pre-verification step after `chmod` and dependency exports, passed `--dep` for invariant-only `out_contract`s, fixed Julia `jl_save_meta` dtype helper syntax and case-insensitive matching, and mapped PyArrow `date32`/`date64` to `"date"`.
 - **Cache invalidation notice**: Updating `r_save_meta`, `py_save_meta`, and `jl_save_meta` changes the derivation hash of existing R, Python, and Julia pipeline nodes, so cached foreign node builds will rebuild once on upgrade.
-
-## [0.57.0] - 2026-12-04
-
-### New features
-
 - **Julia 1.13 toolchain (`julia-bin`)**: the development shell and all generated project, package, and pipeline flakes now use `julia-bin` (Julia 1.13) instead of `julia-lts` (1.10, flagged insecure upstream and uninstallable without an explicit allowance). Dotted `version` values in `tproject.toml` resolve to the matching versioned attribute (`1.13` → `julia_113`). The `jl-package` manifest pins were re-synced to the new depot (JSON 0.21 → 1.13, Parsers 2.8 → 3.0, new StructUtils pin).
 - **Nix snapshot 2026-11-30**: `rstats-on-nix/nixpkgs` moves from 2026-09-23 to 2026-11-30 with the `uv2nix` pin refreshed. The Python LightGBM packaging on the new snapshot is repaired in-house (sources relocated so the wheel ships complete).
 - **Temporary Julia ONNX removal**: `ONNXRunTime`/`ONNX` are out of the dev-shell Julia set while `microsoft/onnxruntime` stays private during the upstream supply-chain investigation (its release archives return 404, so the Julia depot cannot fetch them). Native ONNX scoring and Python `onnxruntime` are unaffected; the packages return with a one-line revert once Microsoft restores the repository.
