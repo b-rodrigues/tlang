@@ -132,34 +132,50 @@ let column_of_json (j : Yojson.Safe.t) : (column_contract, string) result =
       in
       let bool_or key default =
         match List.assoc_opt key pairs with
-        | Some (`Bool b) -> b
-        | _ -> default
+        | None | Some `Null -> Ok default
+        | Some (`Bool b) -> Ok b
+        | Some _ -> Error (Printf.sprintf "Contract column field `%s` must be a boolean." key)
       in
       let opt_num key =
         match List.assoc_opt key pairs with
-        | Some v -> json_to_float_opt v
-        | None -> None
+        | None | Some `Null -> Ok None
+        | Some v ->
+            (match json_to_float_opt v with
+             | Some f when not (Float.is_nan f) && Float.is_finite f -> Ok (Some f)
+             | _ -> Error (Printf.sprintf "Contract column field `%s` must be a finite number or null." key))
       in
-      let in_set =
+      let in_set_res =
         match List.assoc_opt "in_set" pairs with
+        | None | Some `Null -> Ok None
         | Some (`List xs) ->
-            Some (List.filter_map (function `String s -> Some s | `Int i -> Some (string_of_int i) | `Float f -> Some (Printf.sprintf "%.15g" f) | _ -> None) xs)
-        | _ -> None
+            let rec go acc = function
+              | [] -> Ok (Some (List.rev acc))
+              | `String s :: rest -> go (s :: acc) rest
+              | `Int i :: rest -> go (string_of_int i :: acc) rest
+              | `Float f :: rest -> go (Printf.sprintf "%.17g" f :: acc) rest
+              | `Bool b :: rest -> go (string_of_bool b :: acc) rest
+              | _ :: _ -> Error "Contract column field `in_set` must contain only scalar values (string, number, bool)."
+            in
+            go [] xs
+        | Some _ -> Error "Contract column field `in_set` must be an array or null."
       in
-      (match str "name", str "type" with
-       | Error e, _ | _, Error e -> Error e
-       | Ok name, Ok raw_type ->
+      (match str "name", str "type", bool_or "na_allowed" true, bool_or "unique" false, opt_num "min", opt_num "max", in_set_res with
+       | Error e, _, _, _, _, _, _ | _, Error e, _, _, _, _, _
+       | _, _, Error e, _, _, _, _ | _, _, _, Error e, _, _, _
+       | _, _, _, _, Error e, _, _ | _, _, _, _, _, Error e, _
+       | _, _, _, _, _, _, Error e -> Error e
+       | Ok name, Ok raw_type, Ok cc_na_allowed, Ok cc_unique, Ok cc_min, Ok cc_max, Ok cc_in_set ->
            (match normalize_type raw_type with
             | Error e -> Error e
             | Ok cc_type ->
                 Ok {
                   cc_name = name;
                   cc_type;
-                  cc_na_allowed = bool_or "na_allowed" true;
-                  cc_min = opt_num "min";
-                  cc_max = opt_num "max";
-                  cc_in_set = in_set;
-                  cc_unique = bool_or "unique" false;
+                  cc_na_allowed;
+                  cc_min;
+                  cc_max;
+                  cc_in_set;
+                  cc_unique;
                 }))
   | _ -> Error "Contract column entry must be a JSON object."
 
@@ -402,8 +418,11 @@ let column_scalars = function
   | Arrow_table.DatetimeColumn (a, _) -> Array.map (function Some i -> SInt (Int64.to_int i) | None -> SNone) a
   | Arrow_table.NAColumn n -> Array.make n SNone
   | Arrow_table.DictionaryColumn (ids, levels, _) ->
+      let level_arr = Array.of_list levels in
+      let n_levels = Array.length level_arr in
       Array.map (function
-        | Some i -> (match List.nth_opt levels i with Some s -> SString s | None -> SString (string_of_int i))
+        | Some i when i >= 0 && i < n_levels -> SString level_arr.(i)
+        | Some i -> SString (string_of_int i)
         | None -> SNone) ids
   | Arrow_table.ListColumn a -> Array.map (fun _ -> SNone) a
 
@@ -415,7 +434,7 @@ let scalar_to_float = function
 let scalar_to_string = function
   | SString s -> s
   | SInt i -> string_of_int i
-  | SFloat f -> Printf.sprintf "%.15g" f
+  | SFloat f -> Printf.sprintf "%.17g" f
   | SBool true -> "true"
   | SBool false -> "false"
   | SNone -> "NA"
@@ -489,13 +508,19 @@ let verify_table ~(authority : string) ?(redact_samples = false) (c : contract) 
           let (type_ok, type_msg, actual_type) = type_check in
           add ("column:" ^ col_label ^ ":type") type_ok type_msg
             (Some col.cc_type) actual_type;
-          let na_count = Array.fold_left (fun acc s -> if is_none s then acc + 1 else acc) 0 scalars in
+          let na_count =
+            Array.fold_left (fun acc s ->
+              if is_none s then acc + 1
+              else match s with
+                | SFloat f when Float.is_nan f -> acc + 1
+                | _ -> acc) 0 scalars
+          in
           if not col.cc_na_allowed then begin
             let na_msg =
               if na_count = 0 then
                 Printf.sprintf "Column `%s` has no NA values." col_label
               else
-                Printf.sprintf "Column `%s` contains %d NA value(s) but na_allowed = false." col_label na_count
+                Printf.sprintf "Column `%s` contains %d NA/NaN value(s) but na_allowed = false." col_label na_count
             in
             add ("column:" ^ col_label ^ ":na_allowed") (na_count = 0)
               na_msg (Some "0 NA") (Some (string_of_int na_count))
@@ -815,6 +840,8 @@ let verify_invariants ?(redact_samples = false) ~(out_table : Arrow_table.t) ~(d
                    chk_expected = Some direction; chk_actual = Some (Printf.sprintf "%d violations: %s" !bad_count samples) })
       | InvColCompare { left; op; right } ->
           let rule = Printf.sprintf "%s %s %s" left op right in
+          let is_date_col = function Arrow_table.DateColumn _ -> true | _ -> false in
+          let is_dt_col = function Arrow_table.DatetimeColumn _ -> true | _ -> false in
           (match find_column_data out_table left, find_column_data out_table right with
            | None, _ ->
                { chk_name; chk_passed = false;
@@ -824,6 +851,10 @@ let verify_invariants ?(redact_samples = false) ~(out_table : Arrow_table.t) ~(d
                { chk_name; chk_passed = false;
                  chk_message = Printf.sprintf "Output column `%s` for col_compare (%s) is missing." right rule;
                  chk_expected = Some rule; chk_actual = None }
+           | Some ldata, Some rdata when (is_date_col ldata && is_dt_col rdata) || (is_dt_col ldata && is_date_col rdata) ->
+               { chk_name; chk_passed = false;
+                 chk_message = Printf.sprintf "Cannot compare incompatible temporal columns in `%s` (date vs datetime have different units)." rule;
+                 chk_expected = Some "matching temporal types"; chk_actual = Some "date vs datetime" }
            | Some ldata, Some rdata ->
                let ls = column_scalars ldata in
                let rs = column_scalars rdata in
@@ -1026,10 +1057,15 @@ let load_json_table ?(max_bytes = 16 * 1024 * 1024) path : (Arrow_table.t, strin
                in
                (match col_map_len with
                 | Some n ->
+                    let col_arrays =
+                      List.map (fun (k, v) ->
+                        let arr = match v with `List xs -> Array.of_list xs | _ -> [||] in
+                        (k, arr)) pairs
+                    in
                     List.init n (fun i ->
-                      `Assoc (List.map (fun (k, v) ->
-                        let cell = match v with `List xs -> (match List.nth_opt xs i with Some x -> x | None -> `Null) | _ -> `Null in
-                        (k, cell)) pairs))
+                      `Assoc (List.map (fun (k, arr) ->
+                        let cell = if i < Array.length arr then arr.(i) else `Null in
+                        (k, cell)) col_arrays))
                 | None -> [ `Assoc pairs ])
            | `Null -> []
            | other -> [ other ]
@@ -1053,15 +1089,15 @@ let load_json_table ?(max_bytes = 16 * 1024 * 1024) path : (Arrow_table.t, strin
                List.for_all (function
                  | `Null | `Int _ -> true
                  | `Intlit s -> (match int_of_string_opt s with Some _ -> true | None -> false)
-                 | _ -> true) cells
+                 | _ -> false) cells
              in
              let data =
-               if has_string || has_complex then
+               if has_string || has_complex || (has_bool && (has_int || has_float)) then
                  Arrow_table.StringColumn (Array.of_list (List.map (function
                    | `Null -> None
                    | `String s -> Some s
                    | `Int i -> Some (string_of_int i)
-                   | `Float f -> Some (Printf.sprintf "%.15g" f)
+                   | `Float f -> Some (Printf.sprintf "%.17g" f)
                    | `Bool b -> Some (string_of_bool b)
                    | j -> Some (Yojson.Safe.to_string j)) cells))
                else if all_ints_fit then

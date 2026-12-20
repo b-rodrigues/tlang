@@ -909,6 +909,18 @@ let run_tests pass_count fail_count failures _eval_string eval_string_env test t
               && has_sub big_txt "artifact_too_large"
               && has_sub big_txt "size cap");
 
+           let out_ok_inv = write_cli "out_ok_inv.json"
+             {|{"schema_version":"1.0","name":null,"policy":"strict","columns":[{"name":"grp","type":"string","na_allowed":true}],"invariants":[{"kind":"nrow_between","min":1,"max":10}]}|} in
+           let ev_big_inv = Filename.temp_file "ev_big_inv" ".json" in
+           let rc12_inv = run_verify repl ["--node"; "t"; "--phase"; "post"; "--out-contract"; out_ok_inv; "--artifact"; big_csv; "--max-bytes"; "8"; "-o"; ev_big_inv] in
+           let big_inv_txt = read_all ev_big_inv in
+           (try Sys.remove ev_big_inv with _ -> ());
+           check "t verify CLI: oversized artifact with invariants stays unverified (no fake parse error)"
+             (rc12_inv = 0
+              && has_sub big_inv_txt "\"status\": \"unverified\""
+              && has_sub big_inv_txt "artifact_too_large"
+              && not (has_sub big_inv_txt "not a readable table"));
+
            let inv_dep_c = write_cli "inv_dep.json"
              {|{"schema_version":"1.0","name":null,"policy":"strict","columns":[],"invariants":[{"kind":"row_count_preserved","from":"raw"}]}|} in
            let small_out = write_cli "small.csv" "id,grp\n1,low\n" in
@@ -1272,18 +1284,133 @@ let run_tests pass_count fail_count failures _eval_string eval_string_env test t
     c_name = None; c_columns = []; c_policy = PolicyStrict;
     c_invariants = [ InvMonotonic { col = "id"; direction = "asc" } ];
   } in
+  let id_non_na_c : contract = {
+    c_name = None;
+    c_columns = [{ cc_name = "id"; cc_type = "int"; cc_na_allowed = false; cc_min = None; cc_max = None; cc_in_set = None; cc_unique = false }];
+    c_policy = PolicyStrict;
+    c_invariants = [];
+  } in
   let p_nix_proof = make_test_pipeline
     [("raw", raw_node_expr); ("sorted", Ast.mk_expr (Ast.BinOp { op = Ast.Pipe; left = Ast.mk_expr (Ast.Var "raw"); right = Ast.mk_expr (Ast.Call { fn = Ast.mk_expr (Ast.Var "arrange"); args = [(None, Ast.mk_expr (Ast.ColumnRef "id"))] }) }))]
     [("raw", []); ("sorted", ["raw"])]
     [("raw", "R"); ("sorted", "T")]
     [("raw", []); ("sorted", [])]
-    [("raw", None); ("sorted", Some mono_out_c)]
+    [("raw", Some id_non_na_c); ("sorted", Some mono_out_c)]
   in
   let nix_proof = Nix_emit_pipeline.emit_pipeline p_nix_proof in
   check "nix_emit_pipeline emits _contract_proofs.json and --proofs for proven T node only"
     (has_sub nix_proof "_contract_proofs.json"
      && has_sub nix_proof "--proofs _contract_proofs.json"
      && has_sub nix_proof "invariant:monotonic:id");
+
+  (* Real Nix syntax check: nix-instantiate --parse on emitted pipeline with contracts + special chars *)
+  let special_c : contract = {
+    c_name = Some "s'p${e}";
+    c_columns = [{ cc_name = "g"; cc_type = "string"; cc_na_allowed = false; cc_min = None; cc_max = None; cc_in_set = Some ["a'b"; "${x}"; "c''d"]; cc_unique = false }];
+    c_policy = PolicyStrict;
+    c_invariants = [ InvRowCountPreserved { from_node = Some "raw" } ];
+  } in
+  let p_nix_parse = make_test_pipeline
+    [("raw", raw_node_expr); ("clean", raw_node_expr)]
+    [("raw", []); ("clean", ["raw"])]
+    [("raw", "R"); ("clean", "Python")]
+    [("raw", []); ("clean", [(Some "raw", special_c)])]
+    [("raw", Some special_c); ("clean", Some special_c)]
+  in
+  let nix_parse_src = Nix_emit_pipeline.emit_pipeline p_nix_parse in
+  let nix_tmp = Filename.temp_file "t_contract_parse" ".nix" in
+  let oc = open_out nix_tmp in
+  output_string oc nix_parse_src;
+  close_out oc;
+  let parse_rc = Sys.command (Printf.sprintf "nix-instantiate --parse %s >/dev/null 2>&1" (Filename.quote nix_tmp)) in
+  (try Sys.remove nix_tmp with _ -> ());
+  check "emitted Nix with contracts, ${...}, and '' escapes parses with nix-instantiate --parse"
+    (parse_rc = 0);
+
+  (* Regression tests for high/medium review findings *)
+  check "scalar_to_string uses %.17g so 0.1+0.2 and 0.3 stay distinct in unique"
+    (let tbl_f = Arrow_table.create [("x", Arrow_table.FloatColumn [| Some (0.1 +. 0.2); Some 0.3 |])] 2 in
+     let c_f : contract = {
+       c_name = None; c_policy = PolicyStrict; c_invariants = [];
+       c_columns = [{ cc_name = "x"; cc_type = "double"; cc_na_allowed = false; cc_min = None; cc_max = None; cc_in_set = None; cc_unique = true }];
+     } in
+     (Contract.verify_table ~authority:"t_verified" c_f tbl_f).ver_status = "pass");
+
+  check "na_allowed = false flags NaN floats"
+    (let tbl_n = Arrow_table.create [("x", Arrow_table.FloatColumn [| Some 1.0; Some Float.nan |])] 2 in
+     let c_n : contract = {
+       c_name = None; c_policy = PolicyStrict; c_invariants = [];
+       c_columns = [{ cc_name = "x"; cc_type = "double"; cc_na_allowed = false; cc_min = None; cc_max = None; cc_in_set = None; cc_unique = false }];
+     } in
+     (Contract.verify_table ~authority:"t_verified" c_n tbl_n).ver_status = "fail");
+
+  check "col_compare rejects incompatible date vs datetime comparison"
+    (let tbl_t = Arrow_table.create [
+       ("d", Arrow_table.DateColumn [| Some 19000 |]);
+       ("ts", Arrow_table.DatetimeColumn ([| Some 1641081600_000_000L |], Some "UTC"));
+     ] 1 in
+     let c_t : contract = { c_name = None; c_columns = []; c_policy = PolicyStrict; c_invariants = [InvColCompare { left = "d"; op = "<"; right = "ts" }] } in
+     let v_t = Contract.verify_table_full ~authority:"t_verified" c_t tbl_t in
+     v_t.ver_status = "fail" && List.exists (fun (e : Contract.check_entry) -> has_sub e.chk_message "incompatible temporal") v_t.ver_checks);
+
+  check "column_of_json rejects non-bool na_allowed and non-scalar in_set"
+    (Result.is_error (Contract.of_string {|{"schema_version":"1.0","policy":"strict","columns":[{"name":"x","type":"int","na_allowed":"false"}],"invariants":[]}|})
+     && Result.is_error (Contract.of_string {|{"schema_version":"1.0","policy":"strict","columns":[{"name":"x","type":"string","in_set":[["bad"]]}],"invariants":[]}|}));
+
+  check "load_json_table does not silently turn bool in int column into NA"
+    (let jt = Filename.temp_file "t_bool_int" ".json" in
+     let oc = open_out jt in
+     output_string oc {|[{"a":1},{"a":true}]|};
+     close_out oc;
+     let ok = match Contract.load_json_table jt with
+       | Ok tbl -> (match Arrow_table.get_column tbl "a" with Some (Arrow_table.StringColumn _) -> true | _ -> false)
+       | Error _ -> false
+     in
+     (try Sys.remove jt with _ -> ());
+     ok);
+
+  check "partial out_contract preserves undeclared inferred columns for downstream T nodes"
+    (let partial_c : contract = {
+       c_name = None; c_policy = PolicyStrict; c_invariants = [];
+       c_columns = [{ cc_name = "a"; cc_type = "int"; cc_na_allowed = false; cc_min = None; cc_max = None; cc_in_set = None; cc_unique = false }];
+     } in
+     let src_e = Ast.mk_expr (Ast.Call { fn = Ast.mk_expr (Ast.Var "to_dataframe"); args = [(None, Ast.mk_expr (Ast.DictLit [("a", Ast.mk_expr (Ast.ListLit [(None, Ast.mk_expr (Ast.Value (Ast.VInt 1)))])); ("b", Ast.mk_expr (Ast.ListLit [(None, Ast.mk_expr (Ast.Value (Ast.VInt 2)))]))]))] }) in
+     let use_b = Ast.mk_expr (Ast.BinOp { op = Ast.Pipe; left = Ast.mk_expr (Ast.Var "n1"); right = Ast.mk_expr (Ast.Call { fn = Ast.mk_expr (Ast.Var "select"); args = [(None, Ast.mk_expr (Ast.ColumnRef "b"))] }) }) in
+     let p_part = make_test_pipeline [("n1", src_e); ("n2", use_b)] [("n1", []); ("n2", ["n1"])] [("n1", "T"); ("n2", "T")] [("n1", []); ("n2", [])] [("n1", Some partial_c); ("n2", None)] in
+     let ds = Schema_check.check_pipeline_schemas ~file:"part.t" p_part in
+     not (List.exists (fun (d : Diagnostics.diagnostic) -> has_sub d.diag_message "column `b`") ds));
+
+  check "proof engine clears unique on fill/slice/slice_sample and rejects shadowed source"
+    (let c_u : contract = {
+       c_name = None; c_policy = PolicyStrict; c_invariants = [];
+       c_columns = [{ cc_name = "id"; cc_type = "int"; cc_na_allowed = false; cc_min = None; cc_max = None; cc_in_set = None; cc_unique = true }];
+     } in
+     let c_r : contract = { c_name = None; c_policy = PolicyStrict; c_columns = []; c_invariants = [InvRowCountPreserved { from_node = Some "raw" }] } in
+     let fill_e = Ast.mk_expr (Ast.BinOp { op = Ast.Pipe; left = Ast.mk_expr (Ast.Var "raw"); right = Ast.mk_expr (Ast.Call { fn = Ast.mk_expr (Ast.Var "fill"); args = [(None, Ast.mk_expr (Ast.ColumnRef "id"))] }) }) in
+     let slice_e = Ast.mk_expr (Ast.BinOp { op = Ast.Pipe; left = Ast.mk_expr (Ast.Var "raw"); right = Ast.mk_expr (Ast.Call { fn = Ast.mk_expr (Ast.Var "slice"); args = [(None, Ast.mk_expr (Ast.Value (Ast.VInt 1)))] }) }) in
+     let shadow_e = Ast.mk_expr (Ast.Block [
+       { Ast.loc = None; node = Ast.Assignment { name = "raw"; typ = None; expr = Ast.mk_expr (Ast.Value (Ast.VInt 1)) } };
+       { Ast.loc = None; node = Ast.Expression (Ast.mk_expr (Ast.Var "raw")) };
+     ]) in
+     let unique_unproven items =
+       List.exists (fun (it : Schema_check.proof_item) -> it.pi_claim = "column:id:unique" && it.pi_status = "unproven") items
+     in
+     let row_unproven items =
+       List.exists (fun (it : Schema_check.proof_item) -> it.pi_claim = "invariant:row_count_preserved:raw" && it.pi_status = "unproven") items
+     in
+     unique_unproven (Schema_check.prove_contract_on_expr ~deps:["raw"] ~input_contracts:[("raw", c_u)] fill_e c_u)
+     && unique_unproven (Schema_check.prove_contract_on_expr ~deps:["raw"] ~input_contracts:[("raw", c_u)] slice_e c_u)
+     && row_unproven (Schema_check.prove_contract_on_expr ~deps:["raw"] ~input_contracts:[("raw", c_u)] shadow_e c_r));
+
+  check "proof engine ignores non-strict upstream contracts"
+    (let c_warn : contract = {
+       c_name = None; c_policy = PolicyWarn; c_invariants = [];
+       c_columns = [{ cc_name = "id"; cc_type = "int"; cc_na_allowed = false; cc_min = None; cc_max = None; cc_in_set = None; cc_unique = true }];
+     } in
+     let c_out : contract = { c_warn with c_policy = PolicyStrict } in
+     let pass_e = Ast.mk_expr (Ast.Var "raw") in
+     List.for_all (fun (it : Schema_check.proof_item) -> it.pi_status = "unproven")
+       (Schema_check.prove_contract_on_expr ~deps:["raw"] ~input_contracts:[("raw", c_warn)] pass_e c_out));
 
   let ev_partial =
     Contract.evidence_to_json ~proven_claims:["invariant:monotonic:id"] ~node:"s" ~inputs:[]

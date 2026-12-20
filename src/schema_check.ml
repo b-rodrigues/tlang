@@ -699,11 +699,17 @@ let check_pipeline_schemas ?(hydrate_foreign=false) ~(file : string) (p : pipeli
                       } : Diagnostics.diagnostic) :: !diagnostics
                   | _ -> ())) contract_cols
        | _ -> ());
+      (* Merge declared out_contract columns with inferred schema so a partial
+         out_contract never hides undeclared columns downstream. Contract wins on types. *)
       let output_schema =
         match out_contract_schema with
         | Some cols ->
             Hashtbl.replace broken_nodes name false;
-            cols
+            if inferred_schema = [] || is_foreign_runtime then cols
+            else
+              let declared_names = List.map (fun c -> c.sc_name) cols in
+              let extra = List.filter (fun c -> not (List.mem c.sc_name declared_names)) inferred_schema in
+              cols @ extra
         | None ->
             if inferred_schema <> [] then inferred_schema
             else if hydrate_foreign && is_foreign_runtime then
@@ -1037,7 +1043,7 @@ let step_proof_state (st : proof_state) (op : Ast.expr) : proof_state =
                ps_monotonic = List.filter (fun (c, _) -> List.mem c cols) st.ps_monotonic;
                ps_known_cols = Some cols }
        | "relocate" | "group_by" | "ungroup" -> st
-       | "fill" -> { st with ps_row_src = st.ps_row_src }
+       | "fill" -> { st with ps_unique = []; ps_monotonic = [] }
        | "replace_na" ->
            let pairs = extract_named_or_col_args args in
            let filled =
@@ -1062,10 +1068,12 @@ let step_proof_state (st : proof_state) (op : Ast.expr) : proof_state =
            { st with ps_row_src = None; ps_non_na = non_na }
        | "filter" | "t_filter" ->
            { st with ps_row_src = None }
-       | "slice" | "slice_min" | "slice_max" ->
-           { st with ps_row_src = None }
-       | "slice_sample" ->
+       | "slice" ->
+           { st with ps_row_src = None; ps_unique = []; ps_monotonic = [] }
+       | "slice_min" | "slice_max" ->
            { st with ps_row_src = None; ps_monotonic = [] }
+       | "slice_sample" ->
+           { st with ps_row_src = None; ps_unique = []; ps_monotonic = [] }
        | "distinct" ->
            let pos_cols = List.filter_map (fun (k, e) -> if k = None then extract_col_name_opt e else None) args in
            let keep_all = is_true_arg (List.assoc_opt (Some ".keep_all") args) in
@@ -1087,9 +1095,10 @@ let step_proof_state (st : proof_state) (op : Ast.expr) : proof_state =
            let pos_args = List.filter_map (fun (k, e) -> if k = None then Some e else None) args in
            let mono =
              match pos_args with
-             | [{ node = ColumnRef c; _ }] -> [(c, "asc")]
+             | [{ node = ColumnRef c; _ }] ->
+                 if List.mem c st.ps_non_na then [(c, "asc")] else []
              | [{ node = Call { fn = { node = Var "desc"; _ }; args = [(_, { node = ColumnRef c; _ })] }; _ }] ->
-                 [(c, "desc")]
+                 if List.mem c st.ps_non_na then [(c, "desc")] else []
              | _ -> []
            in
            { st with ps_monotonic = mono }
@@ -1098,25 +1107,39 @@ let step_proof_state (st : proof_state) (op : Ast.expr) : proof_state =
   | _ ->
       { ps_row_src = None; ps_non_na = []; ps_unique = []; ps_monotonic = []; ps_known_cols = None }
 
-let rec unwrap_trailing_expr (e : Ast.expr) =
+let rec unwrap_trailing_expr_with_shadows (e : Ast.expr) =
   match e.node with
   | Block stmts ->
-      (match List.rev stmts with
-       | { node = Expression inner; _ } :: _ -> unwrap_trailing_expr inner
-       | _ -> e)
-  | _ -> e
+      let rev = List.rev stmts in
+      (match rev with
+       | { node = Expression inner; _ } :: earlier ->
+           let shadowed =
+             List.filter_map (fun (s : Ast.stmt) ->
+               match s.node with
+               | Assignment { name; _ } | Reassignment { name; _ } -> Some name
+               | _ -> None) earlier
+           in
+           let (tail, inner_shadows) = unwrap_trailing_expr_with_shadows inner in
+           (tail, shadowed @ inner_shadows)
+       | _ -> (e, []))
+  | _ -> (e, [])
 
 let prove_contract_on_expr ~(deps : string list) ~(input_contracts : (string * contract) list)
     (expr : Ast.expr) (c : contract) : proof_item list =
-  let chain = unwrap_pipe (unwrap_trailing_expr expr) in
+  let (tail_expr, shadowed_names) = unwrap_trailing_expr_with_shadows expr in
+  let chain = unwrap_pipe tail_expr in
   let start_src =
     match chain with
-    | { node = Var v; _ } :: _ -> Some v
+    | { node = Var v; _ } :: _ when not (List.mem v shadowed_names) -> Some v
     | _ -> None
   in
   let start_contract =
     match start_src with
-    | Some s -> List.assoc_opt s input_contracts
+    | Some s ->
+        (match List.assoc_opt s input_contracts with
+         (* Only strictly enforced upstream contracts are sound proof premises. *)
+         | Some sc when sc.c_policy = PolicyStrict -> Some sc
+         | _ -> None)
     | None -> None
   in
   let init_state =

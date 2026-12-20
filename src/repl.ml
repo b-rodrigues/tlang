@@ -2100,12 +2100,32 @@ let () =
              | _ -> None
            with Yojson.Json_error _ -> None)
     in
+    let parse_byte_size s =
+      let s = String.trim s in
+      let len = String.length s in
+      if len = 0 then None
+      else
+        let last = Char.uppercase_ascii s.[len - 1] in
+        let mult, num_s =
+          match last with
+          | 'K' -> (1024, String.sub s 0 (len - 1))
+          | 'M' -> (1024 * 1024, String.sub s 0 (len - 1))
+          | 'G' -> (1024 * 1024 * 1024, String.sub s 0 (len - 1))
+          | _ -> (1, s)
+        in
+        match int_of_string_opt (String.trim num_s) with
+        | Some n when n > 0 -> Some (n * mult)
+        | _ -> None
+    in
     let default_max_bytes =
       match Sys.getenv_opt "T_VERIFY_MAX_BYTES" with
       | Some s ->
-          (match int_of_string_opt (String.trim s) with
-           | Some n when n > 0 -> n
-           | _ -> Contract.default_max_artifact_bytes)
+          (match parse_byte_size s with
+           | Some n -> n
+           | None ->
+               Printf.eprintf "t verify: warning: invalid T_VERIFY_MAX_BYTES `%s` (expected positive integer with optional K/M/G suffix); using default %d.\n"
+                 s Contract.default_max_artifact_bytes;
+               Contract.default_max_artifact_bytes)
       | None -> Contract.default_max_artifact_bytes
     in
     let default_redact_samples =
@@ -2276,8 +2296,13 @@ let () =
              in
              let dep_tables = List.rev dep_tables in
              let dep_errors = List.rev dep_errors in
+             let out_too_large =
+               match out_verification with
+               | Some (v, None) -> v.Contract.ver_status = "unverified"
+               | _ -> false
+             in
              let invariant_checks =
-               if existing_node_error then []
+               if existing_node_error || out_too_large then []
                else
                  match out_contract_opt, out_table with
                  | Some c, _ when c.Ast.c_policy = Ast.PolicyAssume -> []

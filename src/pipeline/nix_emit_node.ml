@@ -547,7 +547,6 @@ let emit_node ?(proven_claims = []) (name, expr) deps all_pipeline_node_names im
     in
     forward "T_VERIFY_MAX_BYTES" ^ forward "T_VERIFY_REDACT_SAMPLES"
   in
-  let verify_max_bytes_arg = "${T_VERIFY_MAX_BYTES:+--max-bytes \"$T_VERIFY_MAX_BYTES\"}" in
   let pre_contract_drv =
     if not has_pre_drv then ""
     else
@@ -566,7 +565,7 @@ let emit_node ?(proven_claims = []) (name, expr) deps all_pipeline_node_names im
         @ List.concat_map (fun (dep, _) ->
             [ "--in-contract"; shell_single_quote (dep ^ "=" ^ contract_file_name "in" dep) ]
             @ dep_arg dep) resolved_in_contracts
-        @ [ verify_max_bytes_arg; "--output"; "\"$out/evidence.json\"" ]
+        @ [ "--output"; "\"$out/evidence.json\"" ]
       in
       Printf.sprintf {|
   %s = stdenv.mkDerivation {
@@ -623,7 +622,7 @@ let emit_node ?(proven_claims = []) (name, expr) deps all_pipeline_node_names im
               @ pre_ev_args
               @ proof_args
               @ List.concat_map dep_arg post_deps
-              @ [ verify_max_bytes_arg; "--output"; "\"$out/evidence.json\"" ]
+              @ [ "--output"; "\"$out/evidence.json\"" ]
             in
             String.concat "\n" (
               [
