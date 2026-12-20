@@ -97,7 +97,7 @@ let register env =
                       InvRowCountPreserved { from_node = Option.map rewire_dep_name from_node }
                   | InvKeysSubsetOf { from_node; col } ->
                       InvKeysSubsetOf { from_node = Option.map rewire_dep_name from_node; col }
-                  | (InvNrowBetween _ | InvNcolBetween _ | InvMonotonic _) as inv -> inv) c.c_invariants }
+                  | (InvNrowBetween _ | InvNcolBetween _ | InvMonotonic _ | InvColCompare _) as inv -> inv) c.c_invariants }
             in
             let rewire_in_contracts lst =
               lst

@@ -284,7 +284,7 @@ let rec flatten_meta (v : value) : value =
                       InvRowCountPreserved { from_node = Option.map ns from_node }
                   | InvKeysSubsetOf { from_node; col } ->
                       InvKeysSubsetOf { from_node = Option.map ns from_node; col }
-                  | (InvNrowBetween _ | InvNcolBetween _ | InvMonotonic _) as inv -> inv) c.c_invariants }
+                  | (InvNrowBetween _ | InvNcolBetween _ | InvMonotonic _ | InvColCompare _) as inv -> inv) c.c_invariants }
             in
             let p_in_contracts = merge_fields (fun flat _ ns ->
               List.map (fun (n, cs) ->

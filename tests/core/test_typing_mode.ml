@@ -508,7 +508,7 @@ str_squish(f(1))|} `Types 0 None;
        (* Eval special forms (see eval.ml): callable, never in the env. *)
        "node"; "pyn"; "rn"; "jln"; "qn"; "shn"; "col";
        "contract"; "row_count_preserved"; "keys_subset_of";
-       "nrow_between"; "ncol_between"; "monotonic";
+       "nrow_between"; "ncol_between"; "monotonic"; "col_compare";
        (* Concept doc, not a callable. *)
        "lens";
        (* Internal OCaml helpers with --# blocks, never callable from T. *)

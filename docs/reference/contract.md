@@ -8,7 +8,7 @@ Declares column guarantees and relational invariants for pipeline nodes, attache
 
 - **columns** (`List`): = [] Named `col(...)` specifications.
 
-- **invariants** (`List`): = [] Declarative invariants (`row_count_preserved`, `keys_subset_of`, `nrow_between`, `ncol_between`, `monotonic`).
+- **invariants** (`List`): = [] Declarative invariants (`row_count_preserved`, `keys_subset_of`, `nrow_between`, `ncol_between`, `monotonic`, `col_compare`).
 
 - **policy** (`String`): = "strict" Enforcement policy: "strict", "soft", "warn", or "assume".
 

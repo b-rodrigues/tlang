@@ -1374,9 +1374,28 @@ and eval_expr (env_ref : environment ref) (expr : Ast.expr) : value =
                         (match col_res, dir_res with
                          | Error e, _ | _, Error e -> Error e
                          | Ok col, Ok direction -> Ok (InvMonotonic { col; direction }))
+                    | "col_compare" ->
+                        let str_arg key pos_idx =
+                          match (match named key with Some x -> Some x | None -> List.nth_opt positional pos_idx) with
+                          | None -> Error (Error.type_error (Printf.sprintf "Invariant `col_compare` requires a `%s` argument." key))
+                          | Some e ->
+                              (match e.node with
+                               | Value (VString s) | Value (VSymbol s) when String.trim s <> "" -> Ok s
+                               | _ ->
+                                   (match eval_expr env_ref e with
+                                    | VString s | VSymbol s when String.trim s <> "" -> Ok s
+                                    | VString _ | VSymbol _ -> Error (Error.value_error (Printf.sprintf "Invariant `col_compare` expects non-empty `%s`." key))
+                                    | other -> Error (Error.type_error (Printf.sprintf "Invariant `col_compare` expects `%s` to be a string, got %s." key (Ast.Utils.type_name other)))))
+                        in
+                        (match str_arg "left" 0, str_arg "op" 1, str_arg "right" 2 with
+                         | Error e, _, _ | _, Error e, _ | _, _, Error e -> Error e
+                         | Ok left, Ok (("==" | "!=" | "<" | "<=" | ">" | ">=") as op), Ok right ->
+                             Ok (InvColCompare { left; op; right })
+                         | Ok _, Ok bad_op, Ok _ ->
+                             Error (Error.value_error (Printf.sprintf "Invariant `col_compare` invalid op `%s`. Valid ops: \"==\", \"!=\", \"<\", \"<=\", \">\", \">=\"." bad_op)))
                     | other ->
                         Error (Error.value_error
-                          (Printf.sprintf "Unknown contract invariant `%s`. Valid invariants: row_count_preserved, keys_subset_of, nrow_between, ncol_between, monotonic." other)))
+                          (Printf.sprintf "Unknown contract invariant `%s`. Valid invariants: row_count_preserved, keys_subset_of, nrow_between, ncol_between, monotonic, col_compare." other)))
                | _ -> Error (Error.type_error "Function `contract` expects `invariants` entries to be invariant calls such as row_count_preserved(...).")
              in
              match List.assoc_opt (Some "invariants") args with

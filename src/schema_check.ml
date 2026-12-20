@@ -930,6 +930,15 @@ let check_pipeline_schemas ?(hydrate_foreign=false) ~(file : string) (p : pipeli
               add_contract_diag name
                 (Printf.sprintf "Contract invariant `monotonic` on node `%s` references column `%s`, which is not declared in `out_contract` columns [%s]."
                    name col (String.concat ", " declared_cols))
+          | InvColCompare { left; op; right } when declared_cols <> [] ->
+              if not (List.mem left declared_cols) then
+                add_contract_diag name
+                  (Printf.sprintf "Contract invariant `col_compare` (%s %s %s) on node `%s` references column `%s`, which is not declared in `out_contract` columns [%s]."
+                     left op right name left (String.concat ", " declared_cols));
+              if not (List.mem right declared_cols) then
+                add_contract_diag name
+                  (Printf.sprintf "Contract invariant `col_compare` (%s %s %s) on node `%s` references column `%s`, which is not declared in `out_contract` columns [%s]."
+                     left op right name right (String.concat ", " declared_cols))
           | _ -> ()) c.c_invariants
   ) p.p_out_contracts;
   !contract_diags @ !diagnostics
@@ -1180,6 +1189,9 @@ let prove_contract_on_expr ~(deps : string list) ~(input_contracts : (string * c
       | InvNcolBetween _ ->
           { pi_claim = claim; pi_status = "unproven"; pi_authority = "t_verified";
             pi_reason = "Column-count bounds require runtime verification." }
+      | InvColCompare _ ->
+          { pi_claim = claim; pi_status = "unproven"; pi_authority = "t_verified";
+            pi_reason = "Cross-column predicates require runtime verification." }
     ) c.c_invariants
   in
   col_proofs @ inv_proofs

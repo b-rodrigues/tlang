@@ -533,7 +533,7 @@ let emit_node (name, expr) deps all_pipeline_node_names import_lines runtime ser
           | InvRowCountPreserved { from_node = None }
           | InvKeysSubsetOf { from_node = None; _ } ->
               List.fold_left (fun a d -> if List.mem d a then a else a @ [d]) acc deps
-          | InvNrowBetween _ | InvNcolBetween _ | InvMonotonic _ -> acc
+          | InvNrowBetween _ | InvNcolBetween _ | InvMonotonic _ | InvColCompare _ -> acc
         ) [] c.c_invariants
   in
   let verify_max_bytes_attr =

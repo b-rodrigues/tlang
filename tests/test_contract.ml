@@ -1190,6 +1190,65 @@ let run_tests pass_count fail_count failures _eval_string eval_string_env test t
   check "contract_proofs proves both na_allowed=false and row_count_preserved after replace_na"
     (has_sub proof_replace_na "\"proven\"" && not (has_sub proof_replace_na "\"unproven\""));
 
+  (* ---- Cross-column predicate: col_compare ---- *)
+  let cc_inv : contract = {
+    c_name = None; c_columns = []; c_policy = PolicyStrict;
+    c_invariants = [ InvColCompare { left = "lo"; op = "<="; right = "hi" } ];
+  } in
+  check "col_compare JSON round-trip"
+    (match Contract.of_string (Contract.to_string cc_inv) with
+     | Ok c2 -> c2.c_invariants = cc_inv.c_invariants
+     | Error _ -> false);
+  check "col_compare rejects invalid operator in JSON"
+    (match Contract.of_string {|{"schema_version":"1.0","policy":"strict","columns":[],"invariants":[{"kind":"col_compare","left":"a","op":"===","right":"b"}]}|} with
+     | Error msg -> has_sub msg "invalid op"
+     | Ok _ -> false);
+  check "invariant_check_name formats col_compare"
+    (Contract.invariant_check_name (InvColCompare { left = "start"; op = "<="; right = "end" }) = "invariant:col_compare:start<=end");
+  let cc_tbl_ok = Arrow_table.create [
+    ("lo", Arrow_table.IntColumn [| Some 1; None; Some 9007199254740992 |]);
+    ("hi", Arrow_table.IntColumn [| Some 2; Some 0; Some 9007199254740993 |]);
+  ] 3 in
+  check "col_compare passes with NA skipping and int64 precision"
+    ((Contract.verify_table_full ~authority:"t_verified" cc_inv cc_tbl_ok).ver_status = "pass");
+  let cc_tbl_bad = Arrow_table.create [
+    ("lo", Arrow_table.IntColumn [| Some 1; Some 9007199254740993 |]);
+    ("hi", Arrow_table.IntColumn [| Some 2; Some 9007199254740992 |]);
+  ] 2 in
+  let cc_bad_res = Contract.verify_table_full ~authority:"t_verified" cc_inv cc_tbl_bad in
+  let cc_red_res = Contract.verify_table_full ~authority:"t_verified" ~redact_samples:true cc_inv cc_tbl_bad in
+  check "col_compare fails with row sample and respects redact_samples"
+    (cc_bad_res.ver_status = "fail"
+     && List.exists (fun (e : Contract.check_entry) -> has_sub e.chk_message "row 2:") cc_bad_res.ver_checks
+     && cc_red_res.ver_status = "fail"
+     && List.exists (fun (e : Contract.check_entry) -> has_sub e.chk_message "samples redacted" && not (has_sub e.chk_message "9007199254740993")) cc_red_res.ver_checks);
+  let cc_repl =
+    Ast.Utils.value_to_string
+      (eval_v {|df = to_dataframe([start: [1, 2], stop: [1, 3]]); contract_check(df, contract(invariants = [col_compare(left = "start", op = "<=", right = "stop")]))|})
+  in
+  check "col_compare works in contract_check"
+    (has_sub cc_repl "\"pass\"" && has_sub cc_repl "invariant:col_compare:start<=stop");
+  let c_cc_typo : contract = {
+    c_name = None;
+    c_columns = [
+      { cc_name = "start"; cc_type = "int"; cc_na_allowed = false; cc_min = None; cc_max = None; cc_in_set = None; cc_unique = false };
+      { cc_name = "stop"; cc_type = "int"; cc_na_allowed = false; cc_min = None; cc_max = None; cc_in_set = None; cc_unique = false };
+    ];
+    c_policy = PolicyStrict;
+    c_invariants = [ InvColCompare { left = "start"; op = "<="; right = "end_typo" } ];
+  } in
+  let p_cc_typo = make_test_pipeline
+    [("a", raw_node_expr)] [("a", [])] [("a", "R")] [("a", [])] [("a", Some c_cc_typo)]
+  in
+  check "schema_check flags col_compare column typo against out_contract"
+    (List.exists (fun (d : Diagnostics.diagnostic) ->
+       d.diag_error_class = Diagnostics.Contract_mismatch && has_sub d.diag_message "end_typo")
+       (Schema_check.check_pipeline_schemas ~file:"test.t" p_cc_typo));
+  check "contract_gen_df explicitly rejects col_compare"
+    (match eval_v {|contract_gen_df(contract(columns = [a: col("int"), b: col("int")], invariants = [col_compare(left = "a", op = "<", right = "b")]), nrows = 5)|} with
+     | VError e -> has_sub e.message "col_compare"
+     | _ -> false);
+
   let c_mono_typo : contract = {
     c_name = None;
     c_columns = [{ cc_name = "date"; cc_type = "date"; cc_na_allowed = false; cc_min = None; cc_max = None; cc_in_set = None; cc_unique = false }];

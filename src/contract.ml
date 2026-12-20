@@ -103,6 +103,13 @@ let invariant_to_json = function
         ("col", `String col);
         ("direction", `String direction);
       ]
+  | InvColCompare { left; op; right } ->
+      `Assoc [
+        ("kind", `String "col_compare");
+        ("left", `String left);
+        ("op", `String op);
+        ("right", `String right);
+      ]
 
 let to_json (c : contract) : Yojson.Safe.t =
   `Assoc [
@@ -219,6 +226,18 @@ let invariant_of_json (j : Yojson.Safe.t) : (contract_invariant, string) result 
                 Error (Printf.sprintf "Invariant `monotonic` invalid direction `%s` (expected \"asc\" or \"desc\")." other)
             | _, Error e -> Error e
             | _ -> Error "Invariant `monotonic` is missing string field `col`.")
+       | "col_compare" ->
+           let str_field k =
+             match List.assoc_opt k pairs with
+             | Some (`String s) when String.trim s <> "" -> Ok s
+             | _ -> Error (Printf.sprintf "Invariant `col_compare` is missing non-empty string field `%s`." k)
+           in
+           (match str_field "left", str_field "op", str_field "right" with
+            | Error e, _, _ | _, Error e, _ | _, _, Error e -> Error e
+            | Ok left, Ok (("==" | "!=" | "<" | "<=" | ">" | ">=") as op), Ok right ->
+                Ok (InvColCompare { left; op; right })
+            | Ok _, Ok bad_op, Ok _ ->
+                Error (Printf.sprintf "Invariant `col_compare` invalid op `%s` (expected one of ==, !=, <, <=, >, >=)." bad_op))
        | other ->
            Error (Printf.sprintf "Unknown contract invariant kind `%s`." other))
   | _ -> Error "Contract invariant entry must be a JSON object."
@@ -423,6 +442,7 @@ let invariant_check_name = function
   | InvNrowBetween { min_rows; max_rows } -> "invariant:nrow_between:" ^ range_suffix min_rows max_rows
   | InvNcolBetween { min_cols; max_cols } -> "invariant:ncol_between:" ^ range_suffix min_cols max_cols
   | InvMonotonic { col; _ } -> "invariant:monotonic:" ^ col
+  | InvColCompare { left; op; right } -> "invariant:col_compare:" ^ left ^ op ^ right
 
 (* Verify a table against a contract. Returns checks; assumed policy yields
    no checks (status unverified). When [redact_samples] is true, failure messages
@@ -793,6 +813,70 @@ let verify_invariants ?(redact_samples = false) ~(out_table : Arrow_table.t) ~(d
                  { chk_name; chk_passed = false;
                    chk_message = Printf.sprintf "Column `%s` violates monotonic (%s) at %d transition(s) (samples: %s)." col direction !bad_count samples;
                    chk_expected = Some direction; chk_actual = Some (Printf.sprintf "%d violations: %s" !bad_count samples) })
+      | InvColCompare { left; op; right } ->
+          let rule = Printf.sprintf "%s %s %s" left op right in
+          (match find_column_data out_table left, find_column_data out_table right with
+           | None, _ ->
+               { chk_name; chk_passed = false;
+                 chk_message = Printf.sprintf "Output column `%s` for col_compare (%s) is missing." left rule;
+                 chk_expected = Some rule; chk_actual = None }
+           | _, None ->
+               { chk_name; chk_passed = false;
+                 chk_message = Printf.sprintf "Output column `%s` for col_compare (%s) is missing." right rule;
+                 chk_expected = Some rule; chk_actual = None }
+           | Some ldata, Some rdata ->
+               let ls = column_scalars ldata in
+               let rs = column_scalars rdata in
+               let n = min (Array.length ls) (Array.length rs) in
+               let cmp_ok a b =
+                 let cmp_int c =
+                   match op with
+                   | "==" -> c = 0 | "!=" -> c <> 0
+                   | "<" -> c < 0 | "<=" -> c <= 0
+                   | ">" -> c > 0 | ">=" -> c >= 0
+                   | _ -> false
+                 in
+                 match a, b with
+                 | SInt ia, SInt ib -> cmp_int (Int.compare ia ib)
+                 | _ ->
+                     (match scalar_to_float a, scalar_to_float b with
+                      | Some fa, Some fb ->
+                          if Float.is_nan fa || Float.is_nan fb then false
+                          else
+                            (match op with
+                             | "==" -> fa = fb | "!=" -> fa <> fb
+                             | "<" -> fa < fb | "<=" -> fa <= fb
+                             | ">" -> fa > fb | ">=" -> fa >= fb
+                             | _ -> false)
+                      | _ ->
+                          (match a, b with
+                           | SString sa, SString sb -> cmp_int (String.compare sa sb)
+                           | SBool ba, SBool bb -> cmp_int (Bool.compare ba bb)
+                           | _ -> false))
+               in
+               let bad_count = ref 0 in
+               let bad_samples = ref [] in
+               for i = 0 to n - 1 do
+                 let a = ls.(i) and b = rs.(i) in
+                 if not (is_none a) && not (is_none b) && not (cmp_ok a b) then begin
+                   incr bad_count;
+                   if List.length !bad_samples < 5 then
+                     bad_samples := (Printf.sprintf "row %d: %s vs %s" (i + 1) (scalar_to_string a) (scalar_to_string b)) :: !bad_samples
+                 end
+               done;
+               if !bad_count = 0 then
+                 { chk_name; chk_passed = true;
+                   chk_message = Printf.sprintf "Columns satisfy %s." rule;
+                   chk_expected = Some rule; chk_actual = Some rule }
+               else if redact_samples then
+                 { chk_name; chk_passed = false;
+                   chk_message = Printf.sprintf "Predicate %s failed on %d row(s) (samples redacted)." rule !bad_count;
+                   chk_expected = Some rule; chk_actual = Some (Printf.sprintf "%d violation(s) (redacted)" !bad_count) }
+               else
+                 let samples = String.concat ", " (List.rev !bad_samples) in
+                 { chk_name; chk_passed = false;
+                   chk_message = Printf.sprintf "Predicate %s failed on %d row(s) (samples: %s)." rule !bad_count samples;
+                   chk_expected = Some rule; chk_actual = Some (Printf.sprintf "%d violation(s): %s" !bad_count samples) })
     ) c.c_invariants
 
 let verify_table_full ~(authority : string) ?(redact_samples = false) ?(dep_tables = []) (c : contract) (tbl : Arrow_table.t) : verification =
@@ -802,7 +886,7 @@ let verify_table_full ~(authority : string) ?(redact_samples = false) ?(dep_tabl
     let base = verify_table ~authority ~redact_samples c tbl in
     let unary_invs, rel_invs =
       List.partition (function
-        | InvNrowBetween _ | InvNcolBetween _ | InvMonotonic _ -> true
+        | InvNrowBetween _ | InvNcolBetween _ | InvMonotonic _ | InvColCompare _ -> true
         | InvRowCountPreserved _ | InvKeysSubsetOf _ -> false) c.c_invariants
     in
     let unary_checks =
@@ -826,7 +910,7 @@ let verify_table_full ~(authority : string) ?(redact_samples = false) ?(dep_tabl
                 { chk_name; chk_passed = false;
                   chk_message = Printf.sprintf "Skipped in local check: relational invariant on `%s` requires upstream dependency artifact." col;
                   chk_expected = from_node; chk_actual = Some "skipped" }
-            | InvNrowBetween _ | InvNcolBetween _ | InvMonotonic _ ->
+            | InvNrowBetween _ | InvNcolBetween _ | InvMonotonic _ | InvColCompare _ ->
                 { chk_name; chk_passed = true;
                   chk_message = ""; chk_expected = None; chk_actual = None }) rel_invs
         in

@@ -2256,7 +2256,7 @@ let () =
                      | Ast.InvRowCountPreserved { from_node = None }
                      | Ast.InvKeysSubsetOf { from_node = None; _ } ->
                          List.fold_left (fun a (d, _) -> if List.mem d a then a else d :: a) acc dep_specs
-                     | Ast.InvNrowBetween _ | Ast.InvNcolBetween _ | Ast.InvMonotonic _ -> acc
+                     | Ast.InvNrowBetween _ | Ast.InvNcolBetween _ | Ast.InvMonotonic _ | Ast.InvColCompare _ -> acc
                    ) [] c.Ast.c_invariants
                | _ -> []
              in
@@ -2298,7 +2298,7 @@ let () =
                                     chk_message = Printf.sprintf "Cannot verify %s: %s" chk.chk_name msg;
                                     chk_actual = Some msg }
                               | None -> chk)
-                         | Ast.InvNrowBetween _ | Ast.InvNcolBetween _ | Ast.InvMonotonic _ -> chk
+                         | Ast.InvNrowBetween _ | Ast.InvNcolBetween _ | Ast.InvMonotonic _ | Ast.InvColCompare _ -> chk
                      ) c.Ast.c_invariants raw_checks
                  | Some c, None ->
                      List.map (fun inv ->
@@ -2323,7 +2323,11 @@ let () =
                        | Ast.InvMonotonic { col; direction } ->
                            { Contract.chk_name; chk_passed = false;
                              chk_message = Printf.sprintf "Cannot verify invariant for column `%s`: output artifact is not a readable table." col;
-                             chk_expected = Some direction; chk_actual = None }) c.c_invariants
+                             chk_expected = Some direction; chk_actual = None }
+                       | Ast.InvColCompare { left; op; right } ->
+                           { Contract.chk_name; chk_passed = false;
+                             chk_message = Printf.sprintf "Cannot verify invariant `%s %s %s`: output artifact is not a readable table." left op right;
+                             chk_expected = Some (Printf.sprintf "%s %s %s" left op right); chk_actual = None }) c.c_invariants
                  | None, _ -> []
              in
              let out_verification_only = match out_verification with Some (v, _) -> Some v | None -> None in

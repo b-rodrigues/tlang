@@ -30,7 +30,7 @@ open Ast
 --#
 --# @name contract
 --# @param columns :: List = [] Named `col(...)` specifications.
---# @param invariants :: List = [] Declarative invariants (`row_count_preserved`, `keys_subset_of`, `nrow_between`, `ncol_between`, `monotonic`).
+--# @param invariants :: List = [] Declarative invariants (`row_count_preserved`, `keys_subset_of`, `nrow_between`, `ncol_between`, `monotonic`, `col_compare`).
 --# @param policy :: String = "strict" Enforcement policy: "strict", "soft", "warn", or "assume".
 --# @param name :: String = NA Optional contract name recorded in evidence.
 --# @return :: Contract The contract value.
@@ -124,6 +124,25 @@ open Ast
 --#   contract(invariants = [monotonic(col = "date", direction = "asc")])
 --# @family pipeline
 --# @seealso contract, row_count_preserved
+--# @export
+*)
+
+(*
+--# Cross-column comparison invariant
+--#
+--# Row-level invariant for `contract(invariants = [...])` comparing two columns
+--# row by row where neither value is NA. Parsed inside `contract(invariants = [...])`
+--# so it does not shadow user functions.
+--#
+--# @name col_compare
+--# @param left :: String Left column name.
+--# @param op :: String Comparison operator: `"=="`, `"!="`, `"<"`, `"<="`, `">"`, or `">="`.
+--# @param right :: String Right column name.
+--# @return :: ContractInvariant Declarative invariant entry inside `contract(...)`.
+--# @example
+--#   contract(invariants = [col_compare(left = "start_date", op = "<=", right = "end_date")])
+--# @family pipeline
+--# @seealso contract, monotonic
 --# @export
 *)
 
@@ -768,7 +787,9 @@ let contract_gen_df_fn named_args _env =
                                (match max_cols with
                                 | Some hi when ncols > hi -> Some (Printf.sprintf "Contract has %d column(s), violating invariant ncol_between(max=%d)." ncols hi)
                                 | _ -> None))
-                      | InvRowCountPreserved _ | InvKeysSubsetOf _ | InvMonotonic _ -> None) c.c_invariants
+                      | InvRowCountPreserved _ | InvKeysSubsetOf _ | InvMonotonic _ -> None
+                      | InvColCompare { left; op; right } ->
+                          Some (Printf.sprintf "Function `contract_gen_df` cannot yet synthesize cross-column predicate `col_compare(%s %s %s)`." left op right)) c.c_invariants
                   in
                   (match inv_err with
                    | Some msg -> Error.value_error msg

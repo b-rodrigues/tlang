@@ -294,6 +294,7 @@ and contract_invariant =
   | InvNrowBetween of { min_rows : int option; max_rows : int option }
   | InvNcolBetween of { min_cols : int option; max_cols : int option }
   | InvMonotonic of { col : string; direction : string }
+  | InvColCompare of { left : string; op : string; right : string }
 
 and contract = {
   c_name : string option;
