@@ -81,7 +81,25 @@ contract(columns = [], invariants = [], policy = "strict", name = NA)
 
 `contract(...)` takes named arguments only. It returns a `Contract` value.
 
-Contract invariants can use `row_count_preserved(from = node)`, `keys_subset_of(from = node, col = "id")`, `nrow_between(min = 1, max = 1000)`, `ncol_between(min = 2, max = 20)`, or `monotonic(col = "date", direction = "asc")`. For relational invariants (`row_count_preserved`, `keys_subset_of`), `from` names a direct dependency node in the same pipeline. `nrow_between` and `ncol_between` require at least one non-negative bound with `min <= max` (accepting integers or integral floats such as `1e6`). `monotonic` compares integers without float64 precision loss, skips `NA`, and reports each `NaN` as a single violation.
+Contract invariants can use `row_count_preserved(from = node)`, `keys_subset_of(from = node, col = "id")`, `nrow_between(min = 1, max = 1000)`, `ncol_between(min = 2, max = 20)`, `monotonic(col = "date", direction = "asc")`, or `col_compare(left = "start_date", op = "<=", right = "end_date")`. For relational invariants (`row_count_preserved`, `keys_subset_of`), `from` names a direct dependency node in the same pipeline. `nrow_between` and `ncol_between` require at least one non-negative bound with `min <= max` (accepting integers or integral floats such as `1e6`). `monotonic` compares integers without float64 precision loss, skips `NA`, and reports each `NaN` as a single violation. `col_compare` compares two columns row by row (`==`, `!=`, `<`, `<=`, `>`, `>=`) where neither value is `NA`, skips `NA` pairs, and reports `NaN` or mixed-type pairs as violations.
+
+### Generating Test Data (`propcraft`)
+
+- `contract_to_gen_spec(c, nrows = 30, na_prob = 0.1)` converts a `Contract` into a `prop_gen_df` spec Dict for `prop_for_all(...)` or `prop_show_spec(...)`.
+- `contract_gen_df(c, nrows = 30, na_prob = 0.1, seed = NA)` synthesizes a typed Arrow DataFrame satisfying column types, `na_allowed`, `min`/`max`, `in_set`, `unique`, `nrow_between`, `ncol_between`, and `monotonic`. Passing `seed` makes generation deterministic without mutating global RNG state. Unsatisfiable constraints and `col_compare` return explicit `ValueError` diagnostics.
+
+### Static Proofs (`contract_proofs`)
+
+- `contract_proofs(p)` inspects pure `colcraft` T nodes and reports which contract claims are statically `"proven"` (`authority = "proven"`) versus `"unproven"` (`authority = "t_verified"`):
+  - `row_count_preserved` across `mutate`, `arrange`, `rename`, `select`, `relocate`, `group_by`, `ungroup`, `fill`, and `replace_na`.
+  - `na_allowed = false` from upstream contracts, `drop_na(...)`, and literal non-NA `replace_na(...)`.
+  - `unique = true` from upstream contracts and single-column `distinct($col)`.
+  - `monotonic(col, direction)` from single-key `arrange($col)` or `arrange(desc($col))`.
+- Foreign nodes, unknown verbs, overwritten columns, and runtime-only invariants (`keys_subset_of`, `nrow_between`, `ncol_between`, `col_compare`) are reported honestly as `"unproven"`.
+
+### Runtime Hooks for Opaque Objects (R, Python, Julia)
+
+The existing `tlang` companion packages (`py-package`, `r-package`, `jl-package`) export `verify_object`, `write_evidence`, and `read_evidence` for checking non-tabular objects (such as fitted models or tensors) inside their own runtimes. These helpers emit canonical `evidence.json` (`schema_version = "1.0"`, `authority = "runtime_verified"`) with a `trust` block recording the runtime name, runtime version, and installed versions of declared packages.
 
 ### Verification Limits, Formats, and Tooling
 

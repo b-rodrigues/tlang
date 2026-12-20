@@ -226,16 +226,75 @@ compatibility before a build.</p>
 <code>row_count_preserved(from = node)</code>,
 <code>keys_subset_of(from = node, col = "id")</code>,
 <code>nrow_between(min = 1, max = 1000)</code>,
-<code>ncol_between(min = 2, max = 20)</code>, or
-<code>monotonic(col = "date", direction = "asc")</code>. For relational
-invariants (<code>row_count_preserved</code>,
+<code>ncol_between(min = 2, max = 20)</code>,
+<code>monotonic(col = "date", direction = "asc")</code>, or
+<code>col_compare(left = "start_date", op = "&lt;=", right = "end_date")</code>.
+For relational invariants (<code>row_count_preserved</code>,
 <code>keys_subset_of</code>), <code>from</code> names a direct
 dependency node in the same pipeline. <code>nrow_between</code> and
 <code>ncol_between</code> require at least one non-negative bound with
 <code>min &lt;= max</code> (accepting integers or integral floats such
 as <code>1e6</code>). <code>monotonic</code> compares integers without
 float64 precision loss, skips <code>NA</code>, and reports each
-<code>NaN</code> as a single violation.</p>
+<code>NaN</code> as a single violation. <code>col_compare</code>
+compares two columns row by row (<code>==</code>, <code>!=</code>,
+<code>&lt;</code>, <code>&lt;=</code>, <code>&gt;</code>,
+<code>&gt;=</code>) where neither value is <code>NA</code>, skips
+<code>NA</code> pairs, and reports <code>NaN</code> or mixed-type pairs
+as violations.</p>
+<h3 id="generating-test-data-propcraft">Generating Test Data
+(<code>propcraft</code>)</h3>
+<ul>
+<li><code>contract_to_gen_spec(c, nrows = 30, na_prob = 0.1)</code>
+converts a <code>Contract</code> into a <code>prop_gen_df</code> spec
+Dict for <code>prop_for_all(...)</code> or
+<code>prop_show_spec(...)</code>.</li>
+<li><code>contract_gen_df(c, nrows = 30, na_prob = 0.1, seed = NA)</code>
+synthesizes a typed Arrow DataFrame satisfying column types,
+<code>na_allowed</code>, <code>min</code>/<code>max</code>,
+<code>in_set</code>, <code>unique</code>, <code>nrow_between</code>,
+<code>ncol_between</code>, and <code>monotonic</code>. Passing
+<code>seed</code> makes generation deterministic without mutating global
+RNG state. Unsatisfiable constraints and <code>col_compare</code> return
+explicit <code>ValueError</code> diagnostics.</li>
+</ul>
+<h3 id="static-proofs-contract_proofs">Static Proofs
+(<code>contract_proofs</code>)</h3>
+<ul>
+<li><code>contract_proofs(p)</code> inspects pure <code>colcraft</code>
+T nodes and reports which contract claims are statically
+<code>"proven"</code> (<code>authority = "proven"</code>) versus
+<code>"unproven"</code> (<code>authority = "t_verified"</code>):
+<ul>
+<li><code>row_count_preserved</code> across <code>mutate</code>,
+<code>arrange</code>, <code>rename</code>, <code>select</code>,
+<code>relocate</code>, <code>group_by</code>, <code>ungroup</code>,
+<code>fill</code>, and <code>replace_na</code>.</li>
+<li><code>na_allowed = false</code> from upstream contracts,
+<code>drop_na(...)</code>, and literal non-NA
+<code>replace_na(...)</code>.</li>
+<li><code>unique = true</code> from upstream contracts and single-column
+<code>distinct($col)</code>.</li>
+<li><code>monotonic(col, direction)</code> from single-key
+<code>arrange($col)</code> or <code>arrange(desc($col))</code>.</li>
+</ul></li>
+<li>Foreign nodes, unknown verbs, overwritten columns, and runtime-only
+invariants (<code>keys_subset_of</code>, <code>nrow_between</code>,
+<code>ncol_between</code>, <code>col_compare</code>) are reported
+honestly as <code>"unproven"</code>.</li>
+</ul>
+<h3 id="runtime-hooks-for-opaque-objects-r-python-julia">Runtime Hooks
+for Opaque Objects (R, Python, Julia)</h3>
+<p>The existing <code>tlang</code> companion packages
+(<code>py-package</code>, <code>r-package</code>,
+<code>jl-package</code>) export <code>verify_object</code>,
+<code>write_evidence</code>, and <code>read_evidence</code> for checking
+non-tabular objects (such as fitted models or tensors) inside their own
+runtimes. These helpers emit canonical <code>evidence.json</code>
+(<code>schema_version = "1.0"</code>,
+<code>authority = "runtime_verified"</code>) with a <code>trust</code>
+block recording the runtime name, runtime version, and installed
+versions of declared packages.</p>
 <h3 id="verification-limits-formats-and-tooling">Verification Limits,
 Formats, and Tooling</h3>
 <ul>

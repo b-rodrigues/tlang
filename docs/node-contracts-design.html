@@ -41,12 +41,11 @@
 <h1 id="node-level-contracts-verification-design">Node-Level Contracts
 &amp; Verification (Design)</h1>
 <blockquote>
-<p><strong>Status:</strong> Stages 1–4 implemented (with follow-ups
-listed in the roadmap below). Stages 5–6 remain future work. See the <a
-href="node-contracts.html">user guide</a>. This document records the
-design, implementation status, and remaining roadmap for node-level
-contracts, verification evidence, and trust-aware provenance in T
-pipelines.</p>
+<p><strong>Status:</strong> Stages 1–5 implemented. Stage 6 remains
+future work. See the <a href="node-contracts.html">user guide</a>. This
+document records the design, implementation status, and remaining
+roadmap for node-level contracts, verification evidence, and trust-aware
+provenance in T pipelines.</p>
 </blockquote>
 <hr />
 <h2 id="core-thesis">Core Thesis</h2>
@@ -130,13 +129,17 @@ instead of overwriting pre-step warnings.</td>
 </tr>
 <tr>
 <td><strong>Companion packages (R, Python, Julia)</strong></td>
-<td>T already ships lightweight <code>tlang</code> companion packages in
+<td>T ships lightweight <code>tlang</code> companion packages in
 <code>r-package/</code>, <code>py-package/</code>, and
 <code>jl-package/</code>, wired into Nix builds (<code>r-env</code>,
 <code>PYTHONPATH</code>, <code>JULIA_LOAD_PATH</code>).</td>
-<td><strong>Future (Stage 5)</strong> — currently focused on
-<code>read_node()</code>, inspection, and diffing; runtime hooks for
-opaque non-tabular objects are not yet implemented.</td>
+<td><strong>Implemented (Stage 5)</strong> — all three export
+<code>verify_object</code>, <code>write_evidence</code>, and
+<code>read_evidence</code> for opaque non-tabular objects, emitting
+<code>evidence.json</code> with
+<code>authority = "runtime_verified"</code> and a <code>trust</code>
+block recording runtime and package versions (zero new
+dependencies).</td>
 </tr>
 <tr>
 <td><strong>Native Arrow checker inside every sandbox</strong></td>
@@ -198,20 +201,24 @@ by <code>../t_demos/node_contracts_t</code>.</td>
 <code>expect_unique</code>, <code>expect_no_na</code>,
 <code>expect_between</code>, <code>expect_in</code>,
 <code>expect_type</code>.</td>
-<td><strong>Partial</strong> — declarative contracts cover column
+<td><strong>Implemented</strong> — declarative contracts cover column
 existence, type, <code>na_allowed</code>, <code>unique</code>,
 <code>min</code>/<code>max</code>, <code>in_set</code>,
 <code>row_count_preserved</code>, <code>keys_subset_of</code>,
-<code>nrow_between</code>, <code>ncol_between</code>, and
-<code>monotonic</code>.</td>
+<code>nrow_between</code>, <code>ncol_between</code>,
+<code>monotonic</code>, and <code>col_compare</code>.</td>
 </tr>
 <tr>
 <td><strong>Schema-driven data generation</strong></td>
 <td><code>src/packages/propcraft/</code> builds structured DataFrame
 generators (<code>prop_gen_df</code>, <code>prop_gen_int_range</code>,
 etc.) from plain Dict specs.</td>
-<td><strong>Future (Stage 6)</strong> — not yet connected to node
-contracts.</td>
+<td><strong>Implemented (Stage 6a)</strong> —
+<code>contract_to_gen_spec(c, nrows, na_prob)</code> converts contracts
+into <code>propcraft</code> <code>prop_gen_df</code> specs, and
+<code>contract_gen_df(c, nrows, na_prob, seed)</code> synthesizes
+contract-satisfying DataFrames with explicit errors for unsatisfiable
+constraints.</td>
 </tr>
 </tbody>
 </table>
@@ -590,25 +597,31 @@ provenance.</td>
 <tr>
 <td><strong>5. Runtime hooks in existing <code>tlang</code>
 packages</strong></td>
-<td>Add opt-in checking helpers to <code>r-package/</code>,
+<td>Opt-in <code>verify_object</code>, <code>write_evidence</code>, and
+<code>read_evidence</code> helpers in <code>r-package/</code>,
 <code>py-package/</code>, and <code>jl-package/</code> for opaque
 runtime objects (models, matrices, non-Arrow artifacts), emitting
-<code>runtime_verified</code> evidence with runtime and package
-versions.</td>
-<td><strong>Planned</strong></td>
-<td>Extends contracts beyond tabular/Arrow boundaries.</td>
+<code>runtime_verified</code> evidence with <code>trust</code> metadata
+(runtime and package versions). <code>t-lsp</code> hover displays
+<code>via &lt;runtime&gt; &lt;version&gt;</code>.</td>
+<td><strong>Done</strong></td>
+<td>Extends contracts beyond tabular/Arrow boundaries with zero new
+dependencies.</td>
 </tr>
 <tr>
 <td><strong>6. Advanced verification (future)</strong></td>
-<td><code>propcraft</code> test-data synthesis from
-<code>in_contract</code>; streaming verification for artifacts above the
-size cap; static/symbolic proofs for pure <code>colcraft</code> subsets
-(e.g., <code>mutate</code>/<code>arrange</code> proving
-<code>row_count_preserved</code>, <code>drop_na($x)</code> proving
-<code>na_allowed = false</code>); live LSP
-<code>contract_mismatch</code> diagnostics; cross-column
-predicates.</td>
-<td><strong>Planned</strong></td>
+<td><strong>Done:</strong> <code>propcraft</code> test-data synthesis
+via <code>contract_to_gen_spec</code> and <code>contract_gen_df</code>;
+static proofs for pure <code>colcraft</code> subsets via
+<code>contract_proofs(p)</code> (<code>row_count_preserved</code>,
+<code>na_allowed = false</code> via
+<code>drop_na</code>/<code>replace_na</code>, <code>unique</code>,
+<code>monotonic</code> via <code>arrange</code>); cross-column
+predicates via <code>col_compare(left, op, right)</code>.
+<strong>Planned:</strong> streaming verification for artifacts above the
+size cap; live LSP <code>contract_mismatch</code> diagnostics;
+auto-discharging proven claims inside Nix verification.</td>
+<td><strong>Partial</strong></td>
 <td>Upgrades selected guarantees from <code>t_verified</code> to
 <code>static</code> / <code>proven</code> and removes materialization
 overhead.</td>

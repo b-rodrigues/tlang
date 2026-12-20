@@ -9927,11 +9927,14 @@ Now that you can work with numerical arrays, explore statistical modeling and re
 ### New features
 
 - **Node-level contracts and verification (`contract`, `col`, `contract_to_json`, `contract_check`, `t verify`)**:
-  - **First-class contracts**: Declare column guarantees (`type`, `na_allowed`, `unique`, numeric `min`/`max`, `in_set`) and relational invariants (`row_count_preserved`, `keys_subset_of`) with `contract(...)` and `col(...)`, and attach them to `node`, `rn`, `pyn`, `jln`, `qn`, and `shn` via `out_contract` and `in_contract`. Types normalize to `"int"`, `"double"`, `"string"`, `"bool"`, `"date"`, and `"datetime"`.
-  - **Static compatibility checks (`t check --schema`)**: Checks producer/consumer contract entailment across the DAG (`contract_mismatch` diagnostics in the `schema` phase) before any Nix build, validates that `in_contract` and invariant `from` entries name direct dependencies, rejects relational invariants inside `in_contract`, checks native T `out_contract` declarations against statically inferred schemas, propagates `out_contract` schemas to downstream nodes, and checks `in_contract` requirements against inferred producer schemas when no `out_contract` is set.
-  - **T-owned artifact verification (`t verify`)**: Verifies Arrow IPC file format, Parquet, CSV, and JSON artifacts directly inside Nix node derivations using `tBin` (no extra R, Python, or Julia dependencies required), writing `$out/contract.json` and `$out/evidence.json` sidecars. Supports `--phase pre|post|all` (validated), `--pre-evidence` merging with recomputed top-level `status`/`authority`, and explicit rejection of unsupported binary formats (Arrow IPC stream, gzip/RDS, Python pickle, T default binary serialization, unknown binaries).
-  - **Enforcement policies**: Supports `"strict"` (default; fails the Nix derivation), `"soft"` (writes a `VError` JSON artifact with `code = "AssertionError"` and `context.kind = "ContractError"`, skipping the node body on pre-step failure), `"warn"` (logs warnings, appends `ContractWarning` entries to `$out/warnings`, records `"status": "fail"` with `"policy": "warn"` in evidence, and continues), and `"assume"` (skips runtime checks and invariants, recording `"status": "unverified"` and `"authority": "assumed"`).
-  - **Introspection and provenance**: `explain(p.node)` exposes `contract_evidence` as structured T data (`NA` when absent). `contract_check(df, contract)` runs the same verifier in the REPL (materializing lazy frames) and returns structured check dicts. `t provenance` / `t_provenance()` embeds per-node contract evidence in JSON (`contract_evidence`), RO-Crate (`contractEvidence`), and CycloneDX SBOM (`tlang:contract_evidence`) manifests when `include_meta = true`.
+  - **First-class contracts**: Declare column guarantees (`type`, `na_allowed`, `unique`, numeric `min`/`max`, `in_set`) and invariants (`row_count_preserved`, `keys_subset_of`, `nrow_between`, `ncol_between`, `monotonic`, `col_compare`) with `contract(...)` and `col(...)`, and attach them to `node`, `rn`, `pyn`, `jln`, `qn`, and `shn` via `out_contract` and `in_contract`. Types normalize to `"int"`, `"double"`, `"string"`, `"bool"`, `"date"`, and `"datetime"`. `nrow_between` and `ncol_between` validate non-negative ordered bounds (accepting integral floats such as `1e6`). `monotonic` and `col_compare` compare 64-bit integers directly without float64 precision loss, skip `NA`, and report `NaN` violations.
+  - **Static compatibility checks and proofs (`t check --schema`, `contract_proofs`)**: Checks producer/consumer contract entailment across the DAG (`contract_mismatch` diagnostics in the `schema` phase) before any Nix build, validates that `in_contract` and invariant `from` entries name direct dependencies, rejects relational invariants inside `in_contract`, validates `monotonic`/`col_compare` column names against declared `out_contract` columns, checks native T `out_contract` declarations against statically inferred schemas, propagates `out_contract` schemas to downstream nodes, and checks `in_contract` requirements against inferred producer schemas when no `out_contract` is set. `contract_proofs(p)` reports claims statically proven over pure `colcraft` pipe chains (`authority = "proven"`) versus those requiring runtime verification.
+  - **T-owned artifact verification (`t verify`)**: Verifies Arrow IPC file and stream formats, Parquet, CSV, and JSON artifacts directly inside Nix node derivations using `tBin` (no extra R, Python, or Julia dependencies required), writing `$out/contract.json` and `$out/evidence.json` sidecars with split `<node>__contract_pre`, `<node>__unverified`, and `<node>` derivations so editing `out_contract` never re-runs node compute. Supports `--phase pre|post|all` (validated), `--pre-evidence` merging with recomputed top-level `status`/`authority`, `--max-bytes` / `T_VERIFY_MAX_BYTES` (default `64 MiB`, reporting oversized artifacts as `status = "unverified"` with `artifact_too_large`), `--redact-samples` / `T_VERIFY_REDACT_SAMPLES` (omitting offending sample values from evidence and provenance bundles), and explicit rejection of unsupported binary formats (gzip/RDS, Python pickle, T default binary serialization, unknown binaries). Listed in top-level `t --help` and documented in `docs/cli-json-schemas.md`.
+  - **Enforcement policies**: Supports `"strict"` (default; fails the Nix derivation), `"soft"` (writes a `VError` JSON artifact with `code = "AssertionError"` and `context.kind = "ContractError"`, replacing stale `meta` and skipping the node body on pre-step failure), `"warn"` (logs warnings, appends `ContractWarning` entries to `$out/warnings`, records `"status": "fail"` with `"policy": "warn"` in evidence, and continues), and `"assume"` (skips runtime checks and invariants, recording `"status": "unverified"` and `"authority": "assumed"`).
+  - **Introspection, LSP, and provenance**: `explain(p.node)` exposes `contract_evidence` as structured T data (`NA` when absent). `pipeline_overview()` and `pipeline_overview_markdown()` add a `contract` status column (`pass`, `fail`, `unverified`, `declared`, or `NA`). `t-lsp` hover renders contract evidence (including `runtime_verified` `trust` runtime/version and `unverified` notes) plus hover docs for `in_contract` and `out_contract`. `contract_check(df, contract)` runs shared `Contract.verify_table_full` in the REPL (materializing lazy frames and explicitly marking skipped relational invariants as `unverified`). `t provenance` / `t_provenance()` embeds per-node contract evidence in JSON (`contract_evidence`), RO-Crate (`contractEvidence`), and CycloneDX SBOM (`tlang:contract_evidence`) manifests when `include_meta = true`.
+  - **Runtime hooks for opaque objects (Stage 5)**: `py-package`, `r-package`, and `jl-package` export `verify_object`, `write_evidence`, and `read_evidence` (zero new dependencies), emitting canonical `evidence.json` with `authority = "runtime_verified"` and a `trust` block recording runtime and installed package versions.
+  - **`propcraft` contract data generation (`contract_to_gen_spec`, `contract_gen_df`)**: Converts contracts into `prop_gen_df` specs and synthesizes contract-satisfying Arrow DataFrames (with optional deterministic `seed` and explicit errors for unsatisfiable constraints).
+  - **Reproducible `help/docs.json`**: `t doc` now writes sorted entries one per line with repo-relative `src/` paths instead of absolute local paths.
   - **Pipeline algebra support**: `rename_node`, `swap`, `rewire`, `pipeline_of`, `chain`, `parallel`, `union`, `difference`, `intersect`, `patch`, `filter_node`, `select_node`, `arrange_node`, and dynamic branching (`expand_pipeline`) preserve and rewrite contract references.
   - **Unified foreign DataFrame metadata**: `r_save_meta`, `py_save_meta`, and `jl_save_meta` now emit `columns`, `dtypes`, and `na_counts` alongside `features` for compatibility. `t check --schema --hydrate-foreign` reads `columns` or `features` and parses `dtypes` as either an R object map or a Python/Julia array.
   - **Documentation**: Added [Node-Level Contracts and Verification](node-contracts.md) and updated [node-contracts-design.md](node-contracts-design.md), [api-reference.md](api-reference.md), [index.md](index.md), `README.md`, and `summary.md`.
@@ -11481,7 +11484,8 @@ Fix kinds: `rename_column`, `add_node_arg`, `rename_node`, `replace_text`, `sugg
   "node": string,
   "policy": "strict" | "soft" | "warn" | "assume",
   "status": "pass" | "fail" | "unverified",
-  "authority": "t_verified" | "assumed",
+  "authority": "t_verified" | "runtime_verified" | "assumed",
+  "trust": { "runtime": string, "runtime_version": string, "packages": { [pkg]: string } }, // optional; emitted by companion-package runtime hooks
   "inputs": [ { "node": string, "contract": Contract, "verification": Verification } ],
   "output": { "contract": Contract|null, "verification": Verification|null },
   "invariants": [ CheckEntry ]
@@ -20029,7 +20033,7 @@ By querying the `.drv` path, developers can perform low-level audits, inspect ge
 
 # Node-Level Contracts & Verification (Design)
 
-> **Status:** Stages 1–4 implemented (with follow-ups listed in the roadmap below). Stages 5–6 remain future work. See the [user guide](node-contracts.md).
+> **Status:** Stages 1–5 implemented. Stage 6 remains future work. See the [user guide](node-contracts.md).
 > This document records the design, implementation status, and remaining roadmap for node-level contracts, verification evidence, and trust-aware provenance in T pipelines.
 
 ---
@@ -20059,12 +20063,12 @@ A node claiming its output has no missing values is not the same as verifiable e
 |---|---|---|
 | **Multi-phase verification** | `src/diagnostics.mli` defines `diagnostic_phase = Parse \| Wire \| Schema \| Env \| Build \| Exec`. `t check` runs Tier 1 (`src/pipeline/pipeline_validation.ml`), Tier 2 (`--schema`, `src/schema_check.ml`), and Tier 3 (`--env`, `src/env_check.ml`). | **Implemented** — `t check --schema` checks producer/consumer contract entailment (`contract_mismatch`), validates `in_contract` references and direct-dependency `from` invariants, rejects invariants inside `in_contract`, and compares native T `out_contract` against inferred schemas. |
 | **Per-node artifact sidecars** | Nix node derivations write `$out/artifact`, `$out/class`, `$out/viz`, `$out/meta`, `$out/contract.json`, and `$out/evidence.json` (`src/pipeline/nix_emit_node.ml`). Offline readers share `src/artifact_meta.ml` with mtime caching. | **Implemented** — `r_save_meta`, `py_save_meta`, and `jl_save_meta` emit `columns`, `dtypes`, and gated `na_counts` (`T_COLLECT_NA_COUNTS=1` on contracted nodes only, avoiding O(n) scans for uncontracted nodes and avoiding `to_pandas()` copies for polars). Soft-fail contract errors replace stale `$out/meta`. `py_write_warnings`, `r_write_warnings`, and `jl_write_warnings` append instead of overwriting pre-step warnings. |
-| **Companion packages (R, Python, Julia)** | T already ships lightweight `tlang` companion packages in `r-package/`, `py-package/`, and `jl-package/`, wired into Nix builds (`r-env`, `PYTHONPATH`, `JULIA_LOAD_PATH`). | **Future (Stage 5)** — currently focused on `read_node()`, inspection, and diffing; runtime hooks for opaque non-tabular objects are not yet implemented. |
+| **Companion packages (R, Python, Julia)** | T ships lightweight `tlang` companion packages in `r-package/`, `py-package/`, and `jl-package/`, wired into Nix builds (`r-env`, `PYTHONPATH`, `JULIA_LOAD_PATH`). | **Implemented (Stage 5)** — all three export `verify_object`, `write_evidence`, and `read_evidence` for opaque non-tabular objects, emitting `evidence.json` with `authority = "runtime_verified"` and a `trust` block recording runtime and package versions (zero new dependencies). |
 | **Native Arrow checker inside every sandbox** | `src/arrow/arrow_io.mli` provides native OCaml Arrow IPC (file format `ARROW1` and IPC stream format), Parquet, and CSV readers; `src/contract.ml` (behind `src/contract.mli`) adds JSON table verification and an explicit default size cap (`default_max_artifact_bytes = 64 MiB`, overridable via `T_VERIFY_MAX_BYTES` on nodes or `t verify --max-bytes`, reporting `unverified` with `artifact_too_large` when exceeded); **`tBin` is in `buildInputs` of every node derivation**. | **Implemented** — `nix_emit_node.ml` splits contracted nodes into `<node>__contract_pre` (when `in_contract` is present), `<node>__unverified` (constant `T_COLLECT_NA_COUNTS = "1"`, no contract JSON), and public `<node>` (`t verify` post-step with `--pre-evidence` merge). Uncontracted nodes stay a single derivation with no contract lines. Strict failures dump `$out/evidence.json` (with total offending counts and up to 5 samples) to stderr while keeping `<node>__unverified` cached. |
 | **Provenance & audit bundles** | `src/package_manager/provenance.ml` (`t provenance`) emits deterministic RO-Crate 1.1 JSON-LD, CycloneDX 1.5 SBOM, and T-native JSON from `tproject.toml`, `flake.lock`, `_pipeline/build_log_*.json`, `foreign_meta`, and `intent { ... }` blocks. | **Implemented** — embeds `evidence.json` as `contract_evidence` (JSON), `contractEvidence` (RO-Crate), and `tlang:contract_evidence` (SBOM). |
 | **Tests & CLI verification** | `tests/test_contract.ml` covers `verify_table` / `verify_table_full` (including nullable columns, int64 precision, `NaN`, bounds, skipped relational invariants), `contract_check`, static entailment (including `monotonic` column checks), R -> Python -> Julia chain static checks and Nix emission, a real Arrow IPC stream round-trip, and 16+ `t verify` CLI tests (`strict`, `soft`, `warn`, `assume`, `--pre-evidence` merge, `--max-bytes`, oversized dep error surfacing). | **Implemented** — full Nix sandbox end-to-end execution of contracted T -> R -> Python -> Julia pipelines is exercised by `../t_demos/node_contracts_t`. |
-| **Data invariant vocabulary** | `src/packages/testcraft/` defines `expect_nrow`, `expect_ncol`, `expect_colnames`, `expect_has_colnames`, `expect_unique`, `expect_no_na`, `expect_between`, `expect_in`, `expect_type`. | **Partial** — declarative contracts cover column existence, type, `na_allowed`, `unique`, `min`/`max`, `in_set`, `row_count_preserved`, `keys_subset_of`, `nrow_between`, `ncol_between`, and `monotonic`. |
-| **Schema-driven data generation** | `src/packages/propcraft/` builds structured DataFrame generators (`prop_gen_df`, `prop_gen_int_range`, etc.) from plain Dict specs. | **Future (Stage 6)** — not yet connected to node contracts. |
+| **Data invariant vocabulary** | `src/packages/testcraft/` defines `expect_nrow`, `expect_ncol`, `expect_colnames`, `expect_has_colnames`, `expect_unique`, `expect_no_na`, `expect_between`, `expect_in`, `expect_type`. | **Implemented** — declarative contracts cover column existence, type, `na_allowed`, `unique`, `min`/`max`, `in_set`, `row_count_preserved`, `keys_subset_of`, `nrow_between`, `ncol_between`, `monotonic`, and `col_compare`. |
+| **Schema-driven data generation** | `src/packages/propcraft/` builds structured DataFrame generators (`prop_gen_df`, `prop_gen_int_range`, etc.) from plain Dict specs. | **Implemented (Stage 6a)** — `contract_to_gen_spec(c, nrows, na_prob)` converts contracts into `propcraft` `prop_gen_df` specs, and `contract_gen_df(c, nrows, na_prob, seed)` synthesizes contract-satisfying DataFrames with explicit errors for unsatisfiable constraints. |
 
 ---
 
@@ -20179,8 +20183,8 @@ Invariants like `row_count_preserved` are **binary relations** between an upstre
 | **2. Pre-build static compatibility (`t check --schema`)** | Check producer `out_contract` -> consumer `in_contract` entailment (`contract_mismatch`), validate direct-dependency `from` invariants, reject invariants in `in_contract`, feed `out_contract` into downstream T column checks, and compare native T `out_contract` against inferred schemas. | **Done** | Catches schema/NA/type mismatches across R, Python, Julia, and T before any Nix build. |
 | **3. T-owned artifact verifier in Nix derivations** | Split contracted nodes into `<node>__contract_pre`, `<node>__unverified`, and `<node>` derivations invoking `t verify` on Arrow IPC file format, Parquet, CSV, and JSON artifacts; emit `$out/contract.json` and `$out/evidence.json` with failure counts and samples; dump evidence JSON to stderr on strict failure; keep uncontracted nodes unchanged. | **Done** | Covers R, Python, Julia, T, and Shell tabular nodes in one OCaml implementation with highest trust and decoupled rebuilds. |
 | **4. Introspection, provenance & hardening** | Done: `explain(p.node)` `contract_evidence`, `contract_check(df, contract)` (including unary invariants), `pipeline_overview()` / `pipeline_overview_markdown()` `contract` column, `t-lsp` artifact evidence hover and `in_contract`/`out_contract` hover docs, `t provenance` (JSON / RO-Crate / SBOM), `t verify` in `t --help` and `docs/cli-json-schemas.md`, `docs/reference/` pages via `t doc`, explicit `64 MiB` size cap (`--max-bytes`), Arrow IPC stream reader (`garrow_record_batch_stream_reader_new`), `nrow_between`/`ncol_between`/`monotonic` invariants, gated `na_counts`, `t verify` CLI tests, and R -> Python -> Julia chain tests. | **Done** | End-to-end observability, format coverage, and auditable provenance. |
-| **5. Runtime hooks in existing `tlang` packages** | Add opt-in checking helpers to `r-package/`, `py-package/`, and `jl-package/` for opaque runtime objects (models, matrices, non-Arrow artifacts), emitting `runtime_verified` evidence with runtime and package versions. | **Planned** | Extends contracts beyond tabular/Arrow boundaries. |
-| **6. Advanced verification (future)** | `propcraft` test-data synthesis from `in_contract`; streaming verification for artifacts above the size cap; static/symbolic proofs for pure `colcraft` subsets (e.g., `mutate`/`arrange` proving `row_count_preserved`, `drop_na($x)` proving `na_allowed = false`); live LSP `contract_mismatch` diagnostics; cross-column predicates. | **Planned** | Upgrades selected guarantees from `t_verified` to `static` / `proven` and removes materialization overhead. |
+| **5. Runtime hooks in existing `tlang` packages** | Opt-in `verify_object`, `write_evidence`, and `read_evidence` helpers in `r-package/`, `py-package/`, and `jl-package/` for opaque runtime objects (models, matrices, non-Arrow artifacts), emitting `runtime_verified` evidence with `trust` metadata (runtime and package versions). `t-lsp` hover displays `via <runtime> <version>`. | **Done** | Extends contracts beyond tabular/Arrow boundaries with zero new dependencies. |
+| **6. Advanced verification (future)** | **Done:** `propcraft` test-data synthesis via `contract_to_gen_spec` and `contract_gen_df`; static proofs for pure `colcraft` subsets via `contract_proofs(p)` (`row_count_preserved`, `na_allowed = false` via `drop_na`/`replace_na`, `unique`, `monotonic` via `arrange`); cross-column predicates via `col_compare(left, op, right)`. **Planned:** streaming verification for artifacts above the size cap; live LSP `contract_mismatch` diagnostics; auto-discharging proven claims inside Nix verification. | **Partial** | Upgrades selected guarantees from `t_verified` to `static` / `proven` and removes materialization overhead. |
 
 ### Completed Stage 4 Follow-Ups
 
@@ -20286,7 +20290,25 @@ contract(columns = [], invariants = [], policy = "strict", name = NA)
 
 `contract(...)` takes named arguments only. It returns a `Contract` value.
 
-Contract invariants can use `row_count_preserved(from = node)`, `keys_subset_of(from = node, col = "id")`, `nrow_between(min = 1, max = 1000)`, `ncol_between(min = 2, max = 20)`, or `monotonic(col = "date", direction = "asc")`. For relational invariants (`row_count_preserved`, `keys_subset_of`), `from` names a direct dependency node in the same pipeline. `nrow_between` and `ncol_between` require at least one non-negative bound with `min <= max` (accepting integers or integral floats such as `1e6`). `monotonic` compares integers without float64 precision loss, skips `NA`, and reports each `NaN` as a single violation.
+Contract invariants can use `row_count_preserved(from = node)`, `keys_subset_of(from = node, col = "id")`, `nrow_between(min = 1, max = 1000)`, `ncol_between(min = 2, max = 20)`, `monotonic(col = "date", direction = "asc")`, or `col_compare(left = "start_date", op = "<=", right = "end_date")`. For relational invariants (`row_count_preserved`, `keys_subset_of`), `from` names a direct dependency node in the same pipeline. `nrow_between` and `ncol_between` require at least one non-negative bound with `min <= max` (accepting integers or integral floats such as `1e6`). `monotonic` compares integers without float64 precision loss, skips `NA`, and reports each `NaN` as a single violation. `col_compare` compares two columns row by row (`==`, `!=`, `<`, `<=`, `>`, `>=`) where neither value is `NA`, skips `NA` pairs, and reports `NaN` or mixed-type pairs as violations.
+
+### Generating Test Data (`propcraft`)
+
+- `contract_to_gen_spec(c, nrows = 30, na_prob = 0.1)` converts a `Contract` into a `prop_gen_df` spec Dict for `prop_for_all(...)` or `prop_show_spec(...)`.
+- `contract_gen_df(c, nrows = 30, na_prob = 0.1, seed = NA)` synthesizes a typed Arrow DataFrame satisfying column types, `na_allowed`, `min`/`max`, `in_set`, `unique`, `nrow_between`, `ncol_between`, and `monotonic`. Passing `seed` makes generation deterministic without mutating global RNG state. Unsatisfiable constraints and `col_compare` return explicit `ValueError` diagnostics.
+
+### Static Proofs (`contract_proofs`)
+
+- `contract_proofs(p)` inspects pure `colcraft` T nodes and reports which contract claims are statically `"proven"` (`authority = "proven"`) versus `"unproven"` (`authority = "t_verified"`):
+  - `row_count_preserved` across `mutate`, `arrange`, `rename`, `select`, `relocate`, `group_by`, `ungroup`, `fill`, and `replace_na`.
+  - `na_allowed = false` from upstream contracts, `drop_na(...)`, and literal non-NA `replace_na(...)`.
+  - `unique = true` from upstream contracts and single-column `distinct($col)`.
+  - `monotonic(col, direction)` from single-key `arrange($col)` or `arrange(desc($col))`.
+- Foreign nodes, unknown verbs, overwritten columns, and runtime-only invariants (`keys_subset_of`, `nrow_between`, `ncol_between`, `col_compare`) are reported honestly as `"unproven"`.
+
+### Runtime Hooks for Opaque Objects (R, Python, Julia)
+
+The existing `tlang` companion packages (`py-package`, `r-package`, `jl-package`) export `verify_object`, `write_evidence`, and `read_evidence` for checking non-tabular objects (such as fitted models or tensors) inside their own runtimes. These helpers emit canonical `evidence.json` (`schema_version = "1.0"`, `authority = "runtime_verified"`) with a `trust` block recording the runtime name, runtime version, and installed versions of declared packages.
 
 ### Verification Limits, Formats, and Tooling
 
@@ -26335,6 +26357,39 @@ coef(model)
 
 
 
+# FILE: docs/reference/col_compare.md
+
+# col_compare
+
+Cross-column comparison invariant
+
+Row-level invariant for `contract(invariants = [...])` comparing two columns row by row where neither value is NA. Parsed inside `contract(invariants = [...])` so it does not shadow user functions.
+
+## Parameters
+
+- **left** (`String`): Left column name.
+
+- **op** (`String`): Comparison operator: `"=="`, `"!="`, `"<"`, `"<="`, `">"`, or `">="`.
+
+- **right** (`String`): Right column name.
+
+
+## Returns
+
+Declarative invariant entry inside `contract(...)`.
+
+## Examples
+
+```t
+contract(invariants = [col_compare(left = "start_date", op = "<=", right = "end_date")])
+```
+
+## See Also
+
+[monotonic](monotonic.html), [contract](contract.html)
+
+
+
 # FILE: docs/reference/collect_exceptions.md
 
 # collect_exceptions
@@ -26626,6 +26681,42 @@ contract_check(df, contract(columns = [x: col("int", na_allowed = false)]))
 
 
 
+# FILE: docs/reference/contract_gen_df.md
+
+# contract_gen_df
+
+Generate a DataFrame satisfying a contract
+
+Synthesizes a typed Arrow DataFrame matching a `Contract`'s column names, normalized types, `na_allowed`, `min`/`max` bounds, `in_set`, `unique`, and unary invariants (`nrow_between`, `ncol_between`, `monotonic`). Fails explicitly if the contract is unsatisfiable for the requested `nrows`.
+
+## Parameters
+
+- **contract** (`Contract`): The contract to satisfy.
+
+- **nrows** (`Int`): = 30 Number of rows to generate.
+
+- **na_prob** (`Float`): = 0.1 Probability of NA injection for columns with `na_allowed = true`.
+
+- **seed** (`Int`): = NA Optional integer seed for reproducible generation.
+
+
+## Returns
+
+A DataFrame satisfying the contract.
+
+## Examples
+
+```t
+df = contract_gen_df(c, nrows = 20, seed = 42)
+contract_check(df, c)
+```
+
+## See Also
+
+[contract_to_gen_spec](contract_to_gen_spec.html), [contract_check](contract_check.html), [contract](contract.html)
+
+
+
 # FILE: docs/reference/contract.md
 
 # contract
@@ -26638,7 +26729,7 @@ Declares column guarantees and relational invariants for pipeline nodes, attache
 
 - **columns** (`List`): = [] Named `col(...)` specifications.
 
-- **invariants** (`List`): = [] Declarative invariants (`row_count_preserved`, `keys_subset_of`, `nrow_between`, `ncol_between`, `monotonic`).
+- **invariants** (`List`): = [] Declarative invariants (`row_count_preserved`, `keys_subset_of`, `nrow_between`, `ncol_between`, `monotonic`, `col_compare`).
 
 - **policy** (`String`): = "strict" Enforcement policy: "strict", "soft", "warn", or "assume".
 
@@ -26658,6 +26749,68 @@ contract(columns = [age: col("int", na_allowed = false, min = 0)], policy = "str
 ## See Also
 
 [contract_check](contract_check.html), [contract_to_json](contract_to_json.html), [col](col.html)
+
+
+
+# FILE: docs/reference/contract_proofs.md
+
+# contract_proofs
+
+Attempt static contract proofs on pure colcraft T nodes
+
+Analyzes each node with an `out_contract` and reports which claims (`row_count_preserved`, `na_allowed = false`, `unique`, `monotonic`) can be statically proven (`status = "proven"`, `authority = "proven"`) over pure `colcraft` pipe chains versus those requiring runtime verification.
+
+## Parameters
+
+- **pipeline** (`Pipeline`): The pipeline to analyze.
+
+
+## Returns
+
+Mapping node name to a List of `{claim, status, authority, reason}` Dicts.
+
+## Examples
+
+```t
+contract_proofs(p)
+```
+
+## See Also
+
+[contract_check](contract_check.html), [contract](contract.html)
+
+
+
+# FILE: docs/reference/contract_to_gen_spec.md
+
+# contract_to_gen_spec
+
+Convert a contract into a propcraft generator spec
+
+Builds a `prop_gen_df`-compatible generator specification Dict from a `Contract`, mapping column types, numeric bounds, and `in_set` domains to `propcraft` column generators. Pass the result to `prop_for_all(...)` or `prop_show_spec(...)`.
+
+## Parameters
+
+- **contract** (`Contract`): The contract to convert.
+
+- **nrows** (`Int`): = 30 Number of rows in generated frames.
+
+- **na_prob** (`Float`): = 0.1 Probability of NA injection for nullable columns.
+
+
+## Returns
+
+A `prop_gen_df` generator spec.
+
+## Examples
+
+```t
+contract_to_gen_spec(c, nrows = 10, na_prob = 0.0)
+```
+
+## See Also
+
+[prop_gen_df](prop_gen_df.html), [contract_gen_df](contract_gen_df.html), [contract](contract.html)
 
 
 

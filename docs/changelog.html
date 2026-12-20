@@ -49,57 +49,108 @@
 <li><strong>First-class contracts</strong>: Declare column guarantees
 (<code>type</code>, <code>na_allowed</code>, <code>unique</code>,
 numeric <code>min</code>/<code>max</code>, <code>in_set</code>) and
-relational invariants (<code>row_count_preserved</code>,
-<code>keys_subset_of</code>) with <code>contract(...)</code> and
+invariants (<code>row_count_preserved</code>,
+<code>keys_subset_of</code>, <code>nrow_between</code>,
+<code>ncol_between</code>, <code>monotonic</code>,
+<code>col_compare</code>) with <code>contract(...)</code> and
 <code>col(...)</code>, and attach them to <code>node</code>,
 <code>rn</code>, <code>pyn</code>, <code>jln</code>, <code>qn</code>,
 and <code>shn</code> via <code>out_contract</code> and
 <code>in_contract</code>. Types normalize to <code>"int"</code>,
 <code>"double"</code>, <code>"string"</code>, <code>"bool"</code>,
-<code>"date"</code>, and <code>"datetime"</code>.</li>
-<li><strong>Static compatibility checks
-(<code>t check --schema</code>)</strong>: Checks producer/consumer
-contract entailment across the DAG (<code>contract_mismatch</code>
-diagnostics in the <code>schema</code> phase) before any Nix build,
-validates that <code>in_contract</code> and invariant <code>from</code>
-entries name direct dependencies, rejects relational invariants inside
-<code>in_contract</code>, checks native T <code>out_contract</code>
-declarations against statically inferred schemas, propagates
-<code>out_contract</code> schemas to downstream nodes, and checks
-<code>in_contract</code> requirements against inferred producer schemas
-when no <code>out_contract</code> is set.</li>
+<code>"date"</code>, and <code>"datetime"</code>.
+<code>nrow_between</code> and <code>ncol_between</code> validate
+non-negative ordered bounds (accepting integral floats such as
+<code>1e6</code>). <code>monotonic</code> and <code>col_compare</code>
+compare 64-bit integers directly without float64 precision loss, skip
+<code>NA</code>, and report <code>NaN</code> violations.</li>
+<li><strong>Static compatibility checks and proofs
+(<code>t check --schema</code>, <code>contract_proofs</code>)</strong>:
+Checks producer/consumer contract entailment across the DAG
+(<code>contract_mismatch</code> diagnostics in the <code>schema</code>
+phase) before any Nix build, validates that <code>in_contract</code> and
+invariant <code>from</code> entries name direct dependencies, rejects
+relational invariants inside <code>in_contract</code>, validates
+<code>monotonic</code>/<code>col_compare</code> column names against
+declared <code>out_contract</code> columns, checks native T
+<code>out_contract</code> declarations against statically inferred
+schemas, propagates <code>out_contract</code> schemas to downstream
+nodes, and checks <code>in_contract</code> requirements against inferred
+producer schemas when no <code>out_contract</code> is set.
+<code>contract_proofs(p)</code> reports claims statically proven over
+pure <code>colcraft</code> pipe chains
+(<code>authority = "proven"</code>) versus those requiring runtime
+verification.</li>
 <li><strong>T-owned artifact verification
-(<code>t verify</code>)</strong>: Verifies Arrow IPC file format,
-Parquet, CSV, and JSON artifacts directly inside Nix node derivations
-using <code>tBin</code> (no extra R, Python, or Julia dependencies
-required), writing <code>$out/contract.json</code> and
-<code>$out/evidence.json</code> sidecars. Supports
-<code>--phase pre|post|all</code> (validated),
+(<code>t verify</code>)</strong>: Verifies Arrow IPC file and stream
+formats, Parquet, CSV, and JSON artifacts directly inside Nix node
+derivations using <code>tBin</code> (no extra R, Python, or Julia
+dependencies required), writing <code>$out/contract.json</code> and
+<code>$out/evidence.json</code> sidecars with split
+<code>&lt;node&gt;__contract_pre</code>,
+<code>&lt;node&gt;__unverified</code>, and <code>&lt;node&gt;</code>
+derivations so editing <code>out_contract</code> never re-runs node
+compute. Supports <code>--phase pre|post|all</code> (validated),
 <code>--pre-evidence</code> merging with recomputed top-level
-<code>status</code>/<code>authority</code>, and explicit rejection of
-unsupported binary formats (Arrow IPC stream, gzip/RDS, Python pickle, T
-default binary serialization, unknown binaries).</li>
+<code>status</code>/<code>authority</code>, <code>--max-bytes</code> /
+<code>T_VERIFY_MAX_BYTES</code> (default <code>64 MiB</code>, reporting
+oversized artifacts as <code>status = "unverified"</code> with
+<code>artifact_too_large</code>), <code>--redact-samples</code> /
+<code>T_VERIFY_REDACT_SAMPLES</code> (omitting offending sample values
+from evidence and provenance bundles), and explicit rejection of
+unsupported binary formats (gzip/RDS, Python pickle, T default binary
+serialization, unknown binaries). Listed in top-level
+<code>t --help</code> and documented in
+<code>docs/cli-json-schemas.md</code>.</li>
 <li><strong>Enforcement policies</strong>: Supports
 <code>"strict"</code> (default; fails the Nix derivation),
 <code>"soft"</code> (writes a <code>VError</code> JSON artifact with
 <code>code = "AssertionError"</code> and
-<code>context.kind = "ContractError"</code>, skipping the node body on
-pre-step failure), <code>"warn"</code> (logs warnings, appends
-<code>ContractWarning</code> entries to <code>$out/warnings</code>,
-records <code>"status": "fail"</code> with <code>"policy": "warn"</code>
-in evidence, and continues), and <code>"assume"</code> (skips runtime
+<code>context.kind = "ContractError"</code>, replacing stale
+<code>meta</code> and skipping the node body on pre-step failure),
+<code>"warn"</code> (logs warnings, appends <code>ContractWarning</code>
+entries to <code>$out/warnings</code>, records
+<code>"status": "fail"</code> with <code>"policy": "warn"</code> in
+evidence, and continues), and <code>"assume"</code> (skips runtime
 checks and invariants, recording <code>"status": "unverified"</code> and
 <code>"authority": "assumed"</code>).</li>
-<li><strong>Introspection and provenance</strong>:
+<li><strong>Introspection, LSP, and provenance</strong>:
 <code>explain(p.node)</code> exposes <code>contract_evidence</code> as
 structured T data (<code>NA</code> when absent).
-<code>contract_check(df, contract)</code> runs the same verifier in the
-REPL (materializing lazy frames) and returns structured check dicts.
-<code>t provenance</code> / <code>t_provenance()</code> embeds per-node
-contract evidence in JSON (<code>contract_evidence</code>), RO-Crate
+<code>pipeline_overview()</code> and
+<code>pipeline_overview_markdown()</code> add a <code>contract</code>
+status column (<code>pass</code>, <code>fail</code>,
+<code>unverified</code>, <code>declared</code>, or <code>NA</code>).
+<code>t-lsp</code> hover renders contract evidence (including
+<code>runtime_verified</code> <code>trust</code> runtime/version and
+<code>unverified</code> notes) plus hover docs for
+<code>in_contract</code> and <code>out_contract</code>.
+<code>contract_check(df, contract)</code> runs shared
+<code>Contract.verify_table_full</code> in the REPL (materializing lazy
+frames and explicitly marking skipped relational invariants as
+<code>unverified</code>). <code>t provenance</code> /
+<code>t_provenance()</code> embeds per-node contract evidence in JSON
+(<code>contract_evidence</code>), RO-Crate
 (<code>contractEvidence</code>), and CycloneDX SBOM
 (<code>tlang:contract_evidence</code>) manifests when
 <code>include_meta = true</code>.</li>
+<li><strong>Runtime hooks for opaque objects (Stage 5)</strong>:
+<code>py-package</code>, <code>r-package</code>, and
+<code>jl-package</code> export <code>verify_object</code>,
+<code>write_evidence</code>, and <code>read_evidence</code> (zero new
+dependencies), emitting canonical <code>evidence.json</code> with
+<code>authority = "runtime_verified"</code> and a <code>trust</code>
+block recording runtime and installed package versions.</li>
+<li><strong><code>propcraft</code> contract data generation
+(<code>contract_to_gen_spec</code>,
+<code>contract_gen_df</code>)</strong>: Converts contracts into
+<code>prop_gen_df</code> specs and synthesizes contract-satisfying Arrow
+DataFrames (with optional deterministic <code>seed</code> and explicit
+errors for unsatisfiable constraints).</li>
+<li><strong>Reproducible <code>help/docs.json</code></strong>:
+<code>t doc</code> now writes sorted entries one per line with
+repo-relative <code>src/</code> paths instead of absolute local
+paths.</li>
 <li><strong>Pipeline algebra support</strong>: <code>rename_node</code>,
 <code>swap</code>, <code>rewire</code>, <code>pipeline_of</code>,
 <code>chain</code>, <code>parallel</code>, <code>union</code>,

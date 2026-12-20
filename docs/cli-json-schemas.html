@@ -134,7 +134,8 @@ JSON files (<code>--node</code>, <code>--runtime</code>,
   &quot;node&quot;: string,
   &quot;policy&quot;: &quot;strict&quot; | &quot;soft&quot; | &quot;warn&quot; | &quot;assume&quot;,
   &quot;status&quot;: &quot;pass&quot; | &quot;fail&quot; | &quot;unverified&quot;,
-  &quot;authority&quot;: &quot;t_verified&quot; | &quot;assumed&quot;,
+  &quot;authority&quot;: &quot;t_verified&quot; | &quot;runtime_verified&quot; | &quot;assumed&quot;,
+  &quot;trust&quot;: { &quot;runtime&quot;: string, &quot;runtime_version&quot;: string, &quot;packages&quot;: { [pkg]: string } }, // optional; emitted by companion-package runtime hooks
   &quot;inputs&quot;: [ { &quot;node&quot;: string, &quot;contract&quot;: Contract, &quot;verification&quot;: Verification } ],
   &quot;output&quot;: { &quot;contract&quot;: Contract|null, &quot;verification&quot;: Verification|null },
   &quot;invariants&quot;: [ CheckEntry ]
