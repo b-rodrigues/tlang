@@ -933,3 +933,303 @@ let check_pipeline_schemas ?(hydrate_foreign=false) ~(file : string) (p : pipeli
           | _ -> ()) c.c_invariants
   ) p.p_out_contracts;
   !contract_diags @ !diagnostics
+
+(* ---------- Stage 6b: Static proofs for pure colcraft subsets ---------- *)
+
+type proof_item = {
+  pi_claim : string;
+  pi_status : string;    (* "proven" | "unproven" *)
+  pi_authority : string; (* "proven" | "t_verified" *)
+  pi_reason : string;
+}
+
+type proof_state = {
+  ps_row_src : string option;
+  ps_non_na : string list;
+  ps_unique : string list;
+  ps_monotonic : (string * string) list; (* (col, "asc" | "desc") *)
+  ps_known_cols : string list option;
+}
+
+let is_non_na_literal (e : Ast.expr) =
+  match e.node with
+  | Value (VInt _ | VBool _ | VString _ | VDate _ | VDatetime _) -> true
+  | Value (VFloat f) -> not (Float.is_nan f)
+  | _ -> false
+
+let apply_rename_to_list mapping lst =
+  List.map (fun col ->
+    match List.find_opt (fun (old_n, _) -> old_n = col) mapping with
+    | Some (_, new_n) -> new_n
+    | None -> col) lst
+
+let apply_rename_to_mono mapping lst =
+  List.map (fun (col, dir) ->
+    match List.find_opt (fun (old_n, _) -> old_n = col) mapping with
+    | Some (_, new_n) -> (new_n, dir)
+    | None -> (col, dir)) lst
+
+let extract_col_name_opt (e : Ast.expr) =
+  match e.node with
+  | ColumnRef c -> Some c
+  | Value (VString s) -> Some s
+  | _ -> None
+
+let extract_named_or_col_args args =
+  List.concat_map (fun (k_opt, e) ->
+    match k_opt with
+    | Some k -> [(Utils.strip_dollar k, e)]
+    | None ->
+        (match e.node with
+         | ListLit items ->
+             List.filter_map (fun (lk, lv) ->
+               match lk with
+               | Some k -> Some (Utils.strip_dollar k, lv)
+               | None -> None) items
+         | _ -> [])) args
+
+let is_true_arg = function
+  | Some { node = Value (VBool true); _ } -> true
+  | _ -> false
+
+let step_proof_state (st : proof_state) (op : Ast.expr) : proof_state =
+  match op.node with
+  | Var _ -> st
+  | Call { fn = { node = Var name; _ }; args } ->
+      (match name with
+       | "mutate" ->
+           let new_cols = List.map fst (extract_mutate_new_cols args) in
+           let known =
+             match st.ps_known_cols with
+             | Some ks -> Some (List.fold_left (fun acc c -> if List.mem c acc then acc else acc @ [c]) ks new_cols)
+             | None -> None
+           in
+           { ps_row_src = st.ps_row_src;
+             ps_non_na = List.filter (fun c -> not (List.mem c new_cols)) st.ps_non_na;
+             ps_unique = List.filter (fun c -> not (List.mem c new_cols)) st.ps_unique;
+             ps_monotonic = List.filter (fun (c, _) -> not (List.mem c new_cols)) st.ps_monotonic;
+             ps_known_cols = known }
+       | "rename" ->
+           let mapping = extract_rename_mapping op in
+           let known = Option.map (apply_rename_to_list mapping) st.ps_known_cols in
+           { ps_row_src = st.ps_row_src;
+             ps_non_na = apply_rename_to_list mapping st.ps_non_na;
+             ps_unique = apply_rename_to_list mapping st.ps_unique;
+             ps_monotonic = apply_rename_to_mono mapping st.ps_monotonic;
+             ps_known_cols = known }
+       | "select" ->
+           let cols = extract_select_cols args in
+           if cols = [] then
+             { ps_row_src = st.ps_row_src; ps_non_na = []; ps_unique = []; ps_monotonic = []; ps_known_cols = None }
+           else
+             { ps_row_src = st.ps_row_src;
+               ps_non_na = List.filter (fun c -> List.mem c cols) st.ps_non_na;
+               ps_unique = List.filter (fun c -> List.mem c cols) st.ps_unique;
+               ps_monotonic = List.filter (fun (c, _) -> List.mem c cols) st.ps_monotonic;
+               ps_known_cols = Some cols }
+       | "relocate" | "group_by" | "ungroup" -> st
+       | "fill" -> { st with ps_row_src = st.ps_row_src }
+       | "replace_na" ->
+           let pairs = extract_named_or_col_args args in
+           let filled =
+             List.filter_map (fun (k, rhs) -> if is_non_na_literal rhs then Some k else None) pairs
+           in
+           let non_na =
+             List.fold_left (fun acc c -> if List.mem c acc then acc else c :: acc) st.ps_non_na filled
+           in
+           (* Replacing NA can introduce duplicate values, so drop filled cols from unique. *)
+           let uniq = List.filter (fun c -> not (List.mem c filled)) st.ps_unique in
+           let mono = List.filter (fun (c, _) -> not (List.mem c filled)) st.ps_monotonic in
+           { st with ps_non_na = non_na; ps_unique = uniq; ps_monotonic = mono }
+       | "drop_na" ->
+           let cols = List.filter_map (fun (k, e) -> if k = None then extract_col_name_opt e else None) args in
+           let added =
+             if cols <> [] then cols
+             else Option.value ~default:[] st.ps_known_cols
+           in
+           let non_na =
+             List.fold_left (fun acc c -> if List.mem c acc then acc else c :: acc) st.ps_non_na added
+           in
+           { st with ps_row_src = None; ps_non_na = non_na }
+       | "filter" | "t_filter" ->
+           { st with ps_row_src = None }
+       | "slice" | "slice_min" | "slice_max" ->
+           { st with ps_row_src = None }
+       | "slice_sample" ->
+           { st with ps_row_src = None; ps_monotonic = [] }
+       | "distinct" ->
+           let pos_cols = List.filter_map (fun (k, e) -> if k = None then extract_col_name_opt e else None) args in
+           let keep_all = is_true_arg (List.assoc_opt (Some ".keep_all") args) in
+           let uniq =
+             match pos_cols with
+             | [c] -> [c]
+             | _ -> st.ps_unique
+           in
+           let non_na =
+             if keep_all || pos_cols = [] then st.ps_non_na
+             else List.filter (fun c -> List.mem c pos_cols) st.ps_non_na
+           in
+           let known =
+             if keep_all || pos_cols = [] then st.ps_known_cols
+             else Some pos_cols
+           in
+           { ps_row_src = None; ps_non_na = non_na; ps_unique = uniq; ps_monotonic = []; ps_known_cols = known }
+       | "arrange" ->
+           let pos_args = List.filter_map (fun (k, e) -> if k = None then Some e else None) args in
+           let mono =
+             match pos_args with
+             | [{ node = ColumnRef c; _ }] -> [(c, "asc")]
+             | [{ node = Call { fn = { node = Var "desc"; _ }; args = [(_, { node = ColumnRef c; _ })] }; _ }] ->
+                 [(c, "desc")]
+             | _ -> []
+           in
+           { st with ps_monotonic = mono }
+       | _ ->
+           { ps_row_src = None; ps_non_na = []; ps_unique = []; ps_monotonic = []; ps_known_cols = None })
+  | _ ->
+      { ps_row_src = None; ps_non_na = []; ps_unique = []; ps_monotonic = []; ps_known_cols = None }
+
+let rec unwrap_trailing_expr (e : Ast.expr) =
+  match e.node with
+  | Block stmts ->
+      (match List.rev stmts with
+       | { node = Expression inner; _ } :: _ -> unwrap_trailing_expr inner
+       | _ -> e)
+  | _ -> e
+
+let prove_contract_on_expr ~(deps : string list) ~(input_contracts : (string * contract) list)
+    (expr : Ast.expr) (c : contract) : proof_item list =
+  let chain = unwrap_pipe (unwrap_trailing_expr expr) in
+  let start_src =
+    match chain with
+    | { node = Var v; _ } :: _ -> Some v
+    | _ -> None
+  in
+  let start_contract =
+    match start_src with
+    | Some s -> List.assoc_opt s input_contracts
+    | None -> None
+  in
+  let init_state =
+    match start_contract with
+    | Some sc ->
+        { ps_row_src = start_src;
+          ps_non_na = List.filter_map (fun (col : column_contract) -> if not col.cc_na_allowed then Some col.cc_name else None) sc.c_columns;
+          ps_unique = List.filter_map (fun (col : column_contract) -> if col.cc_unique then Some col.cc_name else None) sc.c_columns;
+          ps_monotonic = List.filter_map (function InvMonotonic { col; direction } -> Some (col, direction) | _ -> None) sc.c_invariants;
+          ps_known_cols = (if sc.c_columns = [] then None else Some (List.map (fun (col : column_contract) -> col.cc_name) sc.c_columns)); }
+    | None ->
+        { ps_row_src = start_src; ps_non_na = []; ps_unique = []; ps_monotonic = []; ps_known_cols = None }
+  in
+  let final_state = List.fold_left step_proof_state init_state chain in
+  let first_dep = match deps with d :: _ -> Some d | [] -> None in
+  let col_proofs =
+    List.concat_map (fun (col : column_contract) ->
+      let na_item =
+        if col.cc_na_allowed then []
+        else if List.mem col.cc_name final_state.ps_non_na then
+          [{ pi_claim = "column:" ^ col.cc_name ^ ":na_allowed";
+             pi_status = "proven"; pi_authority = "proven";
+             pi_reason = Printf.sprintf "Non-NA guarantee on `%s` is preserved/established by pure colcraft verbs." col.cc_name }]
+        else
+          [{ pi_claim = "column:" ^ col.cc_name ^ ":na_allowed";
+             pi_status = "unproven"; pi_authority = "t_verified";
+             pi_reason = Printf.sprintf "Cannot statically prove `%s` has no NA values." col.cc_name }]
+      in
+      let uniq_item =
+        if not col.cc_unique then []
+        else if List.mem col.cc_name final_state.ps_unique then
+          [{ pi_claim = "column:" ^ col.cc_name ^ ":unique";
+             pi_status = "proven"; pi_authority = "proven";
+             pi_reason = Printf.sprintf "Uniqueness on `%s` is preserved/established by pure colcraft verbs." col.cc_name }]
+        else
+          [{ pi_claim = "column:" ^ col.cc_name ^ ":unique";
+             pi_status = "unproven"; pi_authority = "t_verified";
+             pi_reason = Printf.sprintf "Cannot statically prove `%s` values are unique." col.cc_name }]
+      in
+      na_item @ uniq_item
+    ) c.c_columns
+  in
+  let inv_proofs =
+    List.map (fun inv ->
+      let claim = Contract.invariant_check_name inv in
+      match inv with
+      | InvRowCountPreserved { from_node } ->
+          let target = match from_node with Some _ -> from_node | None -> first_dep in
+          (match target, final_state.ps_row_src with
+           | Some want, Some got when want = got ->
+               { pi_claim = claim; pi_status = "proven"; pi_authority = "proven";
+                 pi_reason = Printf.sprintf "All verbs from `%s` preserve row count." want }
+           | _ ->
+               { pi_claim = claim; pi_status = "unproven"; pi_authority = "t_verified";
+                 pi_reason = "Pipe chain contains a verb that may change row count or starts from a different source." })
+      | InvMonotonic { col; direction } ->
+          (match List.assoc_opt col final_state.ps_monotonic with
+           | Some got when got = direction ->
+               { pi_claim = claim; pi_status = "proven"; pi_authority = "proven";
+                 pi_reason = Printf.sprintf "Column `%s` is ordered (%s) by arrange() and preserved downstream." col direction }
+           | _ ->
+               { pi_claim = claim; pi_status = "unproven"; pi_authority = "t_verified";
+                 pi_reason = Printf.sprintf "Cannot statically prove `%s` is monotonic (%s)." col direction })
+      | InvKeysSubsetOf _ ->
+          { pi_claim = claim; pi_status = "unproven"; pi_authority = "t_verified";
+            pi_reason = "Static proof for keys_subset_of is not implemented; verified at runtime." }
+      | InvNrowBetween _ ->
+          { pi_claim = claim; pi_status = "unproven"; pi_authority = "t_verified";
+            pi_reason = "Row-count bounds require runtime verification." }
+      | InvNcolBetween _ ->
+          { pi_claim = claim; pi_status = "unproven"; pi_authority = "t_verified";
+            pi_reason = "Column-count bounds require runtime verification." }
+    ) c.c_invariants
+  in
+  col_proofs @ inv_proofs
+
+let prove_pipeline_contracts (p : pipeline_result) : (string * proof_item list) list =
+  let out_contract_of name =
+    match List.assoc_opt name p.p_out_contracts with
+    | Some c -> c
+    | None -> None
+  in
+  let runtime_of name =
+    match List.assoc_opt name p.p_runtimes with
+    | Some r -> r
+    | None -> "T"
+  in
+  let deps_of name =
+    match List.assoc_opt name p.p_deps with
+    | Some ds -> ds
+    | None -> []
+  in
+  let producer_contracts =
+    List.filter_map (fun (n, c_opt) ->
+      match c_opt with Some c -> Some (n, c) | None -> None) p.p_out_contracts
+  in
+  List.filter_map (fun (name, expr) ->
+    match out_contract_of name with
+    | None -> None
+    | Some c ->
+        if runtime_of name <> "T" then
+          Some (name, List.map (fun claim ->
+            { pi_claim = claim; pi_status = "unproven"; pi_authority = "t_verified";
+              pi_reason = Printf.sprintf "Node runtime is `%s`; static colcraft proofs apply only to T nodes." (runtime_of name) })
+            (List.concat_map (fun (col : column_contract) ->
+               (if not col.cc_na_allowed then ["column:" ^ col.cc_name ^ ":na_allowed"] else [])
+               @ (if col.cc_unique then ["column:" ^ col.cc_name ^ ":unique"] else [])) c.c_columns
+             @ List.map Contract.invariant_check_name c.c_invariants))
+        else
+          let deps = deps_of name in
+          let in_contracts =
+            match List.assoc_opt name p.p_in_contracts with
+            | Some cs ->
+                List.filter_map (fun (dep_opt, ic) ->
+                  match dep_opt with
+                  | Some d -> Some (d, ic)
+                  | None -> (match deps with d :: _ -> Some (d, ic) | [] -> None)) cs
+            | None -> []
+          in
+          let available_inputs =
+            List.fold_left (fun acc (d, pc) ->
+              if List.mem_assoc d acc then acc else (d, pc) :: acc) in_contracts producer_contracts
+          in
+          Some (name, prove_contract_on_expr ~deps ~input_contracts:available_inputs expr c)
+  ) p.p_exprs

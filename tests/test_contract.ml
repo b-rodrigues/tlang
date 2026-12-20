@@ -1156,6 +1156,40 @@ let run_tests pass_count fail_count failures _eval_string eval_string_env test t
      | VError e -> has_sub e.message "ncol_between"
      | _ -> false);
 
+  (* ---- Stage 6b: static colcraft proofs (contract_proofs) ---- *)
+  let proof_res =
+    Ast.Utils.value_to_string
+      (eval_v {|c_in = contract(columns = [id: col("int", na_allowed = false, unique = true), age: col("int", na_allowed = true)]); c_out = contract(columns = [id: col("int", na_allowed = false, unique = true), age: col("int", na_allowed = false)], invariants = [row_count_preserved(from = raw), monotonic(col = "id", direction = "asc")]); p_pr = pipeline { raw = node(command = 1, out_contract = c_in); clean = node(command = raw |> mutate($flag = 1) |> arrange($id), deps = [raw], out_contract = c_out) }; contract_proofs(p_pr)|})
+  in
+  check "contract_proofs proves row_count_preserved, monotonic, and inherited unique on pure colcraft chain"
+    (has_sub proof_res "invariant:row_count_preserved:raw"
+     && has_sub proof_res "invariant:monotonic:id"
+     && has_sub proof_res "\"proven\""
+     && has_sub proof_res "\"unproven\"");
+
+  let proof_drop_na =
+    Ast.Utils.value_to_string
+      (eval_v {|c_d = contract(columns = [age: col("int", na_allowed = false)], invariants = [row_count_preserved(from = raw)]); p_d = pipeline { raw = node(command = 1); clean = node(command = raw |> drop_na($age), deps = [raw], out_contract = c_d) }; contract_proofs(p_d)|})
+  in
+  check "contract_proofs proves na_allowed=false after drop_na and leaves row_count_preserved unproven"
+    (has_sub proof_drop_na "column:age:na_allowed"
+     && has_sub proof_drop_na "\"proven\""
+     && has_sub proof_drop_na "\"unproven\"");
+
+  let proof_foreign =
+    Ast.Utils.value_to_string
+      (eval_v {|c_f = contract(columns = [x: col("int", na_allowed = false)]); p_f = pipeline { rnode = rn(command = <{ data.frame(x = 1) }>, out_contract = c_f) }; contract_proofs(p_f)|})
+  in
+  check "contract_proofs marks foreign R node claims as unproven"
+    (has_sub proof_foreign "\"unproven\"" && not (has_sub proof_foreign "\"proven\""));
+
+  let proof_replace_na =
+    Ast.Utils.value_to_string
+      (eval_v {|c_r = contract(columns = [age: col("int", na_allowed = false)], invariants = [row_count_preserved(from = raw)]); p_r = pipeline { raw = node(command = 1); clean = node(command = raw |> replace_na($age = 0), deps = [raw], out_contract = c_r) }; contract_proofs(p_r)|})
+  in
+  check "contract_proofs proves both na_allowed=false and row_count_preserved after replace_na"
+    (has_sub proof_replace_na "\"proven\"" && not (has_sub proof_replace_na "\"unproven\""));
+
   let c_mono_typo : contract = {
     c_name = None;
     c_columns = [{ cc_name = "date"; cc_type = "date"; cc_na_allowed = false; cc_min = None; cc_max = None; cc_in_set = None; cc_unique = false }];

@@ -804,6 +804,47 @@ let contract_gen_df_fn named_args _env =
                 (Ast.Utils.type_name other))
        | _ -> Error.arity_error_named "contract_gen_df" 1 (List.length pos))
 
+(*
+--# Attempt static contract proofs on pure colcraft T nodes
+--#
+--# Analyzes each node with an `out_contract` and reports which claims
+--# (`row_count_preserved`, `na_allowed = false`, `unique`, `monotonic`) can be
+--# statically proven (`status = "proven"`, `authority = "proven"`) over pure
+--# `colcraft` pipe chains versus those requiring runtime verification.
+--#
+--# @name contract_proofs
+--# @param pipeline :: Pipeline The pipeline to analyze.
+--# @return :: Dict Mapping node name to a List of `{claim, status, authority, reason}` Dicts.
+--# @example
+--#   contract_proofs(p)
+--# @family pipeline
+--# @seealso contract, contract_check
+--# @export
+*)
+let contract_proofs_fn args _env =
+  match args with
+  | [VPipeline p] ->
+      let entries =
+        Schema_check.prove_pipeline_contracts p
+        |> List.map (fun (node_name, items) ->
+             let item_vals =
+               List.map (fun (it : Schema_check.proof_item) ->
+                 (None, VDict [
+                   ("claim", VString it.pi_claim);
+                   ("status", VString it.pi_status);
+                   ("authority", VString it.pi_authority);
+                   ("reason", VString it.pi_reason);
+                 ])) items
+             in
+             (node_name, VList item_vals))
+      in
+      VDict entries
+  | [other] ->
+      Error.type_error
+        (Printf.sprintf "Function `contract_proofs` expects a Pipeline, got %s."
+           (Ast.Utils.type_name other))
+  | _ -> Error.arity_error_named "contract_proofs" 1 (List.length args)
+
 let register env =
   let env =
     Env.add "contract_to_json" (make_builtin ~name:"contract_to_json" 1 contract_to_json_fn) env
@@ -816,5 +857,8 @@ let register env =
   in
   let env =
     Env.add "contract_gen_df" (make_builtin_named ~name:"contract_gen_df" ~variadic:true 1 contract_gen_df_fn) env
+  in
+  let env =
+    Env.add "contract_proofs" (make_builtin ~name:"contract_proofs" 1 contract_proofs_fn) env
   in
   env
