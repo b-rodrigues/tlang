@@ -21,6 +21,16 @@ let nix_verbosity_args verbose =
   if verbose <= 0 then []
   else List.init (max 0 (verbose - 1)) (fun _ -> "--verbose")
 
+let is_failed_status = function
+  | Some "Errored" | Some "SoftFailed" -> true
+  | _ -> false
+
+let compute_root_causes ~is_failed ~deps_of node_names =
+  List.filter (fun name ->
+    if not (is_failed name) then false
+    else not (List.exists is_failed (deps_of name))
+  ) node_names
+
 (*
 --# Print Failed Node Logs
 --#
@@ -501,11 +511,8 @@ let build_pipeline_internal ?verbose ?pipeline_name ?(nix_options : nix_opts opt
       let node_completed_emitted = Hashtbl.create (List.length node_names) in
       let started_building = ref false in
 
-      let is_failed name =
-        match Hashtbl.find_opt statuses name with
-        | Some "Completed" | Some "Cached" -> false
-        | _ -> true
-      in
+      let is_failed name = is_failed_status (Hashtbl.find_opt statuses name) in
+      let deps_of name = match List.assoc_opt name p.p_deps with Some d -> d | None -> [] in
 
       let report_soft_failed_and_build_failed_nodes_list soft_failed =
         List.iter (fun name ->
@@ -1095,14 +1102,7 @@ let build_pipeline_internal ?verbose ?pipeline_name ?(nix_options : nix_opts opt
                     end;
 
                     if List.length soft_failed > 0 then (
-                      let root_causes =
-                        List.filter (fun name ->
-                          if not (is_failed name) then false
-                          else
-                            let deps = match List.assoc_opt name p.p_deps with Some d -> d | None -> [] in
-                            not (List.exists is_failed deps)
-                        ) node_names
-                      in
+                      let root_causes = compute_root_causes ~is_failed ~deps_of node_names in
                       let rec_msg =
                         if root_causes <> [] then
                           let lines =
@@ -1139,12 +1139,7 @@ let build_pipeline_internal ?verbose ?pipeline_name ?(nix_options : nix_opts opt
                     let status_str = if total_failed > 0 then "failed" else "success" in
                     let root_causes =
                       if total_failed > 0 then
-                        List.filter (fun name ->
-                          if not (is_failed name) then false
-                          else
-                            let deps = match List.assoc_opt name p.p_deps with Some d -> d | None -> [] in
-                            not (List.exists is_failed deps)
-                        ) node_names
+                        compute_root_causes ~is_failed ~deps_of node_names
                       else []
                     in
                     emit_remaining_completed_nodes ();
@@ -1239,14 +1234,7 @@ let build_pipeline_internal ?verbose ?pipeline_name ?(nix_options : nix_opts opt
                   Printf.eprintf "\n✖ Pipeline build failed [%s]%s\n%!" error_summary cache_summary
                 );
 
-                let root_causes =
-                  List.filter (fun name ->
-                    if not (is_failed name) then false
-                    else
-                      let deps = match List.assoc_opt name p.p_deps with Some d -> d | None -> [] in
-                      not (List.exists is_failed deps)
-                  ) node_names
-                in
+                let root_causes = compute_root_causes ~is_failed ~deps_of node_names in
 
                 let rec_msg =
                   if root_causes <> [] then
@@ -1291,14 +1279,7 @@ let build_pipeline_internal ?verbose ?pipeline_name ?(nix_options : nix_opts opt
                 let failed_count = List.length errored in
                 let soft_failed_count = List.length soft_failed in
                 let total_failed = failed_count + soft_failed_count in
-                let root_causes =
-                  List.filter (fun name ->
-                    if not (is_failed name) then false
-                    else
-                      let deps = match List.assoc_opt name p.p_deps with Some d -> d | None -> [] in
-                      not (List.exists is_failed deps)
-                  ) node_names
-                in
+                let root_causes = compute_root_causes ~is_failed ~deps_of node_names in
                 emit_remaining_completed_nodes ();
                 let failed_nodes = report_soft_failed_and_build_failed_nodes_list soft_failed in
                 Ndjson_stream.emit_run_finished
