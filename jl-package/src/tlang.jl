@@ -3,7 +3,7 @@ module tlang
 using JSON
 using Serialization
 
-export read_node, read_node_tree, inspect_pipeline, pipeline_overview, inspect_node, lineage, show_code, error_msg, error_code, error_context, warning_msg, list_logs, build_log_to_frame, collect_exceptions, pipeline_nodes, diff_artifacts, diff_nodes, diff_objects, pipeline_edges, pipeline_roots, pipeline_leaves, pipeline_node_depths, pipeline_depth, pipeline_cycles, pipeline_validate, pipeline_to_dot, pipeline_to_mermaid, pipeline_to_frame, pipeline_config_to_frame
+export read_node, read_node_tree, inspect_pipeline, pipeline_overview, inspect_node, lineage, show_code, error_msg, error_code, error_context, warning_msg, list_logs, build_log_to_frame, collect_exceptions, pipeline_nodes, diff_artifacts, diff_nodes, diff_objects, pipeline_edges, pipeline_roots, pipeline_leaves, pipeline_node_depths, pipeline_depth, pipeline_cycles, pipeline_validate, pipeline_to_dot, pipeline_to_mermaid, pipeline_to_frame, pipeline_config_to_frame, verify_object, write_evidence, read_evidence
 
 const FIXTURE_LOGS = ["build_log_ocaml_mock.json", "build_log_legacy_version.json"]
 
@@ -2081,6 +2081,189 @@ function pipeline_config_to_frame(;
         push!(rows, row)
     end
     return rows
+end
+
+# ---------------------------------------------------------------------------
+# Stage 5: Runtime contract verification hooks for opaque Julia objects
+# ---------------------------------------------------------------------------
+
+const _VALID_CONTRACT_POLICIES = ("strict", "soft", "warn", "assume")
+
+function _contract_package_versions(packages::Union{Vector{String}, Nothing})
+    versions = Dict{String, String}()
+    packages === nothing && return versions
+    for pkg in packages
+        ver_str = "unknown"
+        try
+            sym = Symbol(pkg)
+            if isdefined(Main, sym)
+                mod = getfield(Main, sym)
+                if mod isa Module
+                    pv = Base.pkgversion(mod)
+                    pv !== nothing && (ver_str = string(pv))
+                end
+            end
+        catch
+            ver_str = "unknown"
+        end
+        versions[pkg] = ver_str
+    end
+    return versions
+end
+
+function _normalize_contract_check_result(name::String, res)
+    if res isa Bool
+        return Dict{String, Any}(
+            "name" => name,
+            "passed" => res,
+            "message" => res ? "Check `$(name)` passed." : "Check `$(name)` failed.",
+            "expected" => nothing,
+            "actual" => nothing,
+        )
+    elseif res isa AbstractDict
+        passed = Bool(get(res, "passed", get(res, :passed, false)))
+        default_msg = passed ? "Check `$(name)` passed." : "Check `$(name)` failed."
+        msg = get(res, "message", get(res, :message, default_msg))
+        exp = get(res, "expected", get(res, :expected, nothing))
+        act = get(res, "actual", get(res, :actual, nothing))
+        return Dict{String, Any}(
+            "name" => name,
+            "passed" => passed,
+            "message" => msg === nothing ? default_msg : string(msg),
+            "expected" => exp === nothing ? nothing : string(exp),
+            "actual" => act === nothing ? nothing : string(act),
+        )
+    else
+        return Dict{String, Any}(
+            "name" => name,
+            "passed" => false,
+            "message" => "Check `$(name)` returned unsupported type `$(typeof(res))`; expected Bool or Dict with `passed`.",
+            "expected" => "Bool or Dict",
+            "actual" => string(typeof(res)),
+        )
+    end
+end
+
+"""
+    verify_object(obj, checks; node="node", policy="strict", packages=nothing, contract=nothing)
+
+Run declarative check callables against an opaque Julia object and return a
+dictionary matching T's canonical `evidence.json` schema (`schema_version = "1.0"`).
+Uses `authority = "runtime_verified"` when checks run and `"assumed"` when
+`policy == "assume"`.
+"""
+function verify_object(
+    obj,
+    checks::AbstractDict;
+    node::String = "node",
+    policy::String = "strict",
+    packages::Union{Vector{String}, Nothing} = nothing,
+    contract = nothing
+)
+    if !(policy in _VALID_CONTRACT_POLICIES)
+        error("Invalid policy `$(policy)`. Valid policies: $(join(_VALID_CONTRACT_POLICIES, ", ")).")
+    end
+
+    trust = Dict{String, Any}(
+        "runtime" => "Julia",
+        "runtime_version" => string(VERSION),
+        "packages" => _contract_package_versions(packages),
+    )
+
+    if policy == "assume"
+        ver = Dict{String, Any}(
+            "status" => "unverified",
+            "authority" => "assumed",
+            "checks" => Dict{String, Any}[],
+        )
+        return Dict{String, Any}(
+            "schema_version" => "1.0",
+            "node" => node,
+            "policy" => policy,
+            "status" => "unverified",
+            "authority" => "assumed",
+            "trust" => trust,
+            "inputs" => Any[],
+            "output" => Dict{String, Any}("contract" => contract, "verification" => ver),
+            "invariants" => Any[],
+        )
+    end
+
+    entries = Dict{String, Any}[]
+    for (k, fn) in sort(collect(checks); by = p -> string(first(p)))
+        name = string(k)
+        if !(fn isa Function)
+            push!(entries, Dict{String, Any}(
+                "name" => name,
+                "passed" => false,
+                "message" => "Check `$(name)` is not callable.",
+                "expected" => "Function",
+                "actual" => string(typeof(fn)),
+            ))
+            continue
+        end
+        try
+            res = fn(obj)
+            push!(entries, _normalize_contract_check_result(name, res))
+        catch err
+            push!(entries, Dict{String, Any}(
+                "name" => name,
+                "passed" => false,
+                "message" => "Check `$(name)` raised $(typeof(err)): $(sprint(showerror, err))",
+                "expected" => nothing,
+                "actual" => string(typeof(err)),
+            ))
+        end
+    end
+
+    if isempty(entries)
+        status = "unverified"
+        authority = "assumed"
+    else
+        status = all(e -> e["passed"] === true, entries) ? "pass" : "fail"
+        authority = "runtime_verified"
+    end
+
+    ver = Dict{String, Any}(
+        "status" => status,
+        "authority" => authority,
+        "checks" => entries,
+    )
+    return Dict{String, Any}(
+        "schema_version" => "1.0",
+        "node" => node,
+        "policy" => policy,
+        "status" => status,
+        "authority" => authority,
+        "trust" => trust,
+        "inputs" => Any[],
+        "output" => Dict{String, Any}("contract" => contract, "verification" => ver),
+        "invariants" => Any[],
+    )
+end
+
+"""
+    write_evidence(evidence, path::String)
+
+Write a runtime contract evidence dictionary to JSON.
+"""
+function write_evidence(evidence::AbstractDict, path::String)
+    open(path, "w") do io
+        JSON.print(io, evidence, 2)
+        write(io, '\n')
+    end
+    return path
+end
+
+"""
+    read_evidence(path::String)
+
+Read an `evidence.json` file into a Julia dictionary.
+"""
+function read_evidence(path::String)
+    data = JSON.parsefile(path)
+    data isa AbstractDict || error("Evidence file `$(path)` must contain a JSON object.")
+    return data
 end
 
 end # module

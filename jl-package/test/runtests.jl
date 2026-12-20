@@ -657,3 +657,77 @@ end
         @test cfg[1]["serializer"] === nothing
     end
 end
+
+@testset "Runtime Contract Verification (Stage 5)" begin
+    ev = verify_object(
+        Dict("coef" => [1.0, 2.0]),
+        Dict(
+            "has_coef" => o -> haskey(o, "coef"),
+            "two_params" => o -> Dict("passed" => length(o["coef"]) == 2, "message" => "ok", "expected" => 2, "actual" => length(o["coef"])),
+        );
+        node = "fit_jl",
+        packages = ["nonexistent_tlang_test_pkg"],
+    )
+    @test ev["schema_version"] == "1.0"
+    @test ev["node"] == "fit_jl"
+    @test ev["status"] == "pass"
+    @test ev["authority"] == "runtime_verified"
+    @test ev["trust"]["runtime"] == "Julia"
+    @test ev["trust"]["packages"]["nonexistent_tlang_test_pkg"] == "unknown"
+
+    ev_fail = verify_object(
+        Dict{String, Any}(),
+        Dict("ok" => _ -> true, "boom" => _ -> error("broken"));
+        node = "m",
+        policy = "warn",
+    )
+    @test ev_fail["status"] == "fail"
+    @test ev_fail["policy"] == "warn"
+    @test ev_fail["authority"] == "runtime_verified"
+    @test occursin("broken", ev_fail["output"]["verification"]["checks"][1]["message"])
+
+    called = Ref(false)
+    ev_assume = verify_object(
+        nothing,
+        Dict("c" => _ -> (called[] = true; false));
+        policy = "assume",
+    )
+    @test !called[]
+    @test ev_assume["status"] == "unverified"
+    @test ev_assume["authority"] == "assumed"
+    @test isempty(ev_assume["output"]["verification"]["checks"])
+
+    @test_throws ErrorException verify_object(nothing, Dict{String, Function}(); policy = "bogus")
+
+    mktempdir() do tmp_dir
+        path = joinpath(tmp_dir, "evidence.json")
+        write_evidence(ev, path)
+        loaded = read_evidence(path)
+        @test loaded["status"] == "pass"
+        @test loaded["node"] == "fit_jl"
+        @test loaded["authority"] == "runtime_verified"
+
+        bad_path = joinpath(tmp_dir, "bad.json")
+        write(bad_path, "[1, 2, 3]\n")
+        @test_throws ErrorException read_evidence(bad_path)
+    end
+
+    ev_empty = verify_object(nothing, Dict{String, Function}(); node = "empty")
+    @test ev_empty["status"] == "unverified"
+    @test ev_empty["authority"] == "assumed"
+    @test isempty(ev_empty["output"]["verification"]["checks"])
+
+    ev_edge = verify_object(
+        nothing,
+        Dict{String, Any}("not_fn" => 123, "bad_ret" => _ -> 42);
+        node = "edge",
+        packages = ["JSON"],
+        contract = Dict("schema_version" => "1.0", "name" => "model_c"),
+    )
+    @test ev_edge["status"] == "fail"
+    edge_by_name = Dict(c["name"] => c for c in ev_edge["output"]["verification"]["checks"])
+    @test occursin("not callable", edge_by_name["not_fn"]["message"])
+    @test occursin("unsupported type", edge_by_name["bad_ret"]["message"])
+    @test ev_edge["output"]["contract"]["name"] == "model_c"
+    @test ev_edge["trust"]["packages"]["JSON"] != "unknown"
+end

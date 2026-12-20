@@ -133,3 +133,36 @@ Get the nodes and their dependencies as a data frame:
 nodes <- pipeline_nodes()
 print(nodes)
 ```
+
+## Runtime contract verification
+
+Verify opaque R objects (fitted models, matrices, S3/S4 objects) that `t verify`
+cannot inspect on disk, and emit canonical `evidence.json` (`schema_version =
+"1.0"`, `authority = "runtime_verified"`) with a `trust` block recording R and
+package versions:
+
+```r
+library(tlang)
+
+ev <- verify_object(
+  fit,
+  list(
+    is_lm = function(m) inherits(m, "lm"),
+    two_coefs = function(m) list(
+      passed = length(coef(m)) == 2L,
+      message = "expected 2 coefficients",
+      expected = 2,
+      actual = length(coef(m))
+    )
+  ),
+  node = "fit_r",
+  policy = "strict",
+  packages = c("stats")
+)
+write_evidence(ev, "evidence.json")
+loaded <- read_evidence("evidence.json")
+```
+
+Set `policy = "assume"` to skip running checks (`status = "unverified"`,
+`authority = "assumed"`). Errors raised inside check functions are captured as
+failed check entries. Missing packages record version `"unknown"`.

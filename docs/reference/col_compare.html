@@ -1,0 +1,102 @@
+<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml">
+<head>
+  <meta charset="utf-8" />
+  <meta name="generator" content="pandoc 3.11" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=yes" />
+  <title>T Function Reference - col_compare</title>
+  <style>
+    /* Default styles provided by pandoc.
+    ** See https://pandoc.org/MANUAL.html#variables-for-html for config info.
+    */
+    span.smallcaps{font-variant: small-caps;}
+    div.columns{display: flex; gap: 1.5em;}
+    div.column{flex: auto;}
+    @media screen {
+    div.columns{gap: min(4vw, 1.5em);}
+    div.column{overflow-x: auto;}
+    }
+    div.hanging-indent{margin-left: 1.5em; text-indent: -1.5em;}
+    /* The extra [class] is a hack that increases specificity enough to
+       override a similar rule in reveal.js */
+    ul.task-list[class]{list-style: none;}
+    ul.task-list li input[type="checkbox"] {
+      font-size: inherit;
+      width: 0.8em;
+      margin: 0 0.8em 0.2em -1.6em;
+      vertical-align: middle;
+    }
+  </style>
+  <link rel="stylesheet" href="../style.css" />
+</head>
+<body>
+<nav>
+    <a href="../index.html">Home</a>
+    <a href="../getting-started.html">Get Started</a>
+    <a href="../language_overview.html">Overview</a>
+    <a href="../api-reference.html">API Docs</a>
+    <a href="https://github.com/b-rodrigues/tlang">GitHub</a>
+</nav>
+<div class="container">
+<h1 id="col_compare">col_compare</h1>
+<p>Cross-column comparison invariant</p>
+<p>Row-level invariant for <code>contract(invariants = [...])</code>
+comparing two columns row by row where neither value is NA. Parsed
+inside <code>contract(invariants = [...])</code> so it does not shadow
+user functions.</p>
+<h2 id="parameters">Parameters</h2>
+<ul>
+<li><p><strong>left</strong> (<code>String</code>): Left column
+name.</p></li>
+<li><p><strong>op</strong> (<code>String</code>): Comparison operator:
+<code>"=="</code>, <code>"!="</code>, <code>"&lt;"</code>,
+<code>"&lt;="</code>, <code>"&gt;"</code>, or
+<code>"&gt;="</code>.</p></li>
+<li><p><strong>right</strong> (<code>String</code>): Right column
+name.</p></li>
+</ul>
+<h2 id="returns">Returns</h2>
+<p>Declarative invariant entry inside <code>contract(...)</code>.</p>
+<h2 id="examples">Examples</h2>
+<pre class="t"><code>contract(invariants = [col_compare(left = &quot;start_date&quot;, op = &quot;&lt;=&quot;, right = &quot;end_date&quot;)])</code></pre>
+<h2 id="see-also">See Also</h2>
+<p><a href="monotonic.html">monotonic</a>, <a
+href="contract.html">contract</a></p>
+</div>
+<footer>
+    <p>Best viewed with a sense of curiosity.</p>
+    <a href="https://github.com/b-rodrigues/tlang">View Source on GitHub</a>
+</footer>
+
+<script>
+    document.addEventListener("DOMContentLoaded", function () {
+        const blocks = document.querySelectorAll("pre");
+        for (const block of blocks) {
+            const button = document.createElement("button");
+            button.className = "copy-btn";
+            button.innerText = "COPY";
+
+            button.addEventListener("click", () => {
+                // Get pre content excluding the button specifically
+                // Since button is not inside a potential code tag if pandoc produces <pre><code>
+                // but if we use innerText on pre, we might get the button's text too.
+                const clone = block.cloneNode(true);
+                const btnInClone = clone.querySelector(".copy-btn");
+                if (btnInClone) btnInClone.remove();
+
+                const code = clone.innerText.trim();
+
+                navigator.clipboard.writeText(code).then(() => {
+                    button.innerText = "COPIED!";
+                    setTimeout(() => { button.innerText = "COPY"; }, 2000);
+                }).catch((err) => {
+                    console.error("Failed to copy!", err);
+                });
+            });
+
+            block.appendChild(button);
+        }
+    });
+</script>
+</body>
+</html>

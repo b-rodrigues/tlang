@@ -74,6 +74,8 @@ let register env =
           p_patterns     = reorder p.p_patterns;
           p_iterations   = reorder p.p_iterations;
           p_flakes       = reorder p.p_flakes;
+          p_in_contracts = reorder p.p_in_contracts;
+          p_out_contracts = reorder p.p_out_contracts;
           p_provenance   = reorder p.p_provenance;
           p_has_patterns = p.p_has_patterns;
         }

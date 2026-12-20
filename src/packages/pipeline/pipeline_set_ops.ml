@@ -38,6 +38,8 @@ let filter_node_set keep_set p =
     p_patterns     = List.filter (fun (n, _) -> keep_set n) p.p_patterns;
     p_iterations   = List.filter (fun (n, _) -> keep_set n) p.p_iterations;
     p_flakes       = List.filter (fun (n, _) -> keep_set n) p.p_flakes;
+    p_in_contracts = List.filter (fun (n, _) -> keep_set n) p.p_in_contracts;
+    p_out_contracts = List.filter (fun (n, _) -> keep_set n) p.p_out_contracts;
     p_provenance   = List.filter (fun (n, _) -> keep_set n) p.p_provenance;
     p_has_patterns = (List.filter (fun (n, _) -> keep_set n) p.p_patterns <> []);
   }
@@ -71,6 +73,8 @@ let union p1 p2 =
       p_patterns     = p1.p_patterns @ p2.p_patterns;
       p_iterations   = p1.p_iterations @ p2.p_iterations;
       p_flakes       = p1.p_flakes @ p2.p_flakes;
+      p_in_contracts = p1.p_in_contracts @ p2.p_in_contracts;
+      p_out_contracts = p1.p_out_contracts @ p2.p_out_contracts;
       p_provenance   = p1.p_provenance @ p2.p_provenance;
       p_has_patterns = p1.p_has_patterns || p2.p_has_patterns;
     })
@@ -113,6 +117,8 @@ let patch p1 p2 =
     p_patterns     = p1_filtered.p_patterns @ p2_filtered.p_patterns;
     p_iterations   = p1_filtered.p_iterations @ p2_filtered.p_iterations;
     p_flakes       = p1_filtered.p_flakes @ p2_filtered.p_flakes;
+    p_in_contracts = p1_filtered.p_in_contracts @ p2_filtered.p_in_contracts;
+    p_out_contracts = p1_filtered.p_out_contracts @ p2_filtered.p_out_contracts;
     p_provenance   = p1_filtered.p_provenance @ p2_filtered.p_provenance;
     p_has_patterns = p1_filtered.p_has_patterns || p2_filtered.p_has_patterns;
   }

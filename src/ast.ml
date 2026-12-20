@@ -155,6 +155,8 @@ and pipeline_result = {
   p_patterns     : (string * pattern_expr) list; (* Map node name -> pattern *)
   p_iterations   : (string * string) list;       (* Map node name -> iteration type *)
   p_flakes       : (string * string option) list; (* Map node name -> optional flake path *)
+  p_in_contracts : (string * (string option * contract) list) list; (* Map node name -> input contracts *)
+  p_out_contracts : (string * contract option) list; (* Map node name -> output contract *)
   p_provenance   : (string * option_provenance) list; (* Map node name -> per-option source provenance *)
 }
 
@@ -241,6 +243,8 @@ and unbuilt_node = {
   un_pattern : pattern_expr option;     (* None = no dynamic branching *)
   un_iteration : string;                (* "vector" | "list" *)
   un_flake : string option;             (* Optional path to a dedicated Nix flake *)
+  un_in_contracts : (string option * contract) list;
+  un_out_contract : contract option;
 }
 
 (** Result of a ?<{...}> shell escape — carries stdout, stderr, and exit code.
@@ -266,6 +270,37 @@ and interval = {
   iv_start : int64;
   iv_end : int64;
   iv_tz : string option;
+}
+
+and enforcement_policy =
+  | PolicyStrict
+  | PolicySoft
+  | PolicyWarn
+  | PolicyAssume
+
+and column_contract = {
+  cc_name : string;
+  cc_type : string;
+  cc_na_allowed : bool;
+  cc_min : float option;
+  cc_max : float option;
+  cc_in_set : string list option;
+  cc_unique : bool;
+}
+
+and contract_invariant =
+  | InvRowCountPreserved of { from_node : string option }
+  | InvKeysSubsetOf of { from_node : string option; col : string }
+  | InvNrowBetween of { min_rows : int option; max_rows : int option }
+  | InvNcolBetween of { min_cols : int option; max_cols : int option }
+  | InvMonotonic of { col : string; direction : string }
+  | InvColCompare of { left : string; op : string; right : string }
+
+and contract = {
+  c_name : string option;
+  c_columns : column_contract list;
+  c_invariants : contract_invariant list;
+  c_policy : enforcement_policy;
 }
 
 and serializer = {
@@ -365,6 +400,9 @@ and value =
     }
   (* testcraft: result of an expect_* comparison *)
   | VExpect of expect_kind
+  (* Node-level contracts: first-class declarative values *)
+  | VContract of contract
+  | VColSpec of column_contract
 
 
 
@@ -2506,6 +2544,8 @@ module Utils = struct
     | VDuration _ -> "Duration"
     | VInterval _ -> "Interval"
     | VIntent _ -> "Intent"
+    | VContract _ -> "Contract"
+    | VColSpec _ -> "ColSpec"
     | VFormula _ -> "Formula"
     | VSerializer _ -> "Serializer"
     | VComputedNode _ -> "ComputedNode"
@@ -2819,6 +2859,12 @@ module Utils = struct
     | VIntent { intent_fields } ->
         let field_to_string (k, v) = k ^ ": \"" ^ String.escaped v ^ "\"" in
         "Intent{" ^ (intent_fields |> List.map field_to_string |> String.concat ", ") ^ "}"
+    | VContract c ->
+        let policy = match c.c_policy with PolicyStrict -> "strict" | PolicySoft -> "soft" | PolicyWarn -> "warn" | PolicyAssume -> "assume" in
+        Printf.sprintf "Contract{columns=[%s], policy=\"%s\"}"
+          (String.concat ", " (List.map (fun col -> col.cc_name ^ ":" ^ col.cc_type) c.c_columns)) policy
+    | VColSpec c ->
+        Printf.sprintf "col(\"%s\")" c.cc_type
     | VFormula { response; predictors; _ } ->
         Printf.sprintf "%s ~ %s"
           (String.concat " + " response)
@@ -3229,6 +3275,8 @@ let rec is_compatible (v : value) (t : typ) : bool =
   | VFactor _, TCustom "Factor" -> true
   | VNodeResult _, TCustom "NodeResult" -> true
   | VIntent _, TCustom "Intent" -> true
+  | VContract _, TCustom "Contract" -> true
+  | VColSpec _, TCustom "ColSpec" -> true
   | VQuo _, TCustom "Quosure" -> true
   | VShellResult _, TCustom "ShellResult" -> true
 

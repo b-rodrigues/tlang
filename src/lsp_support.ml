@@ -89,9 +89,249 @@ let offset_to_line_char text offset =
   done;
   (!line, utf16_len_between text !line_start n)
 
+(* Pure AST extractor for literal contract(...) bindings and pipeline node
+   contracts, enabling live LSP contract_mismatch diagnostics without evaluating
+   arbitrary user code. *)
+let lsp_contract_of_expr (env_contracts : (string * Ast.contract) list) (e : Ast.expr) : Ast.contract option =
+  let parse_num (ne : Ast.expr) =
+    match ne.Ast.node with
+    | Ast.Value (Ast.VInt i) -> Some (float_of_int i)
+    | Ast.Value (Ast.VFloat f) -> Some f
+    | Ast.UnOp { op = Ast.Neg; operand = { node = Ast.Value (Ast.VInt i); _ } } -> Some (-. float_of_int i)
+    | Ast.UnOp { op = Ast.Neg; operand = { node = Ast.Value (Ast.VFloat f); _ } } -> Some (-. f)
+    | _ -> None
+  in
+  let parse_int (ne : Ast.expr) =
+    match parse_num ne with
+    | Some f when Float.is_finite f && Float.is_integer f -> Some (int_of_float f)
+    | _ -> None
+  in
+  let parse_bool (be : Ast.expr) =
+    match be.Ast.node with
+    | Ast.Value (Ast.VBool b) -> Some b
+    | _ -> None
+  in
+  let parse_str (se : Ast.expr) =
+    match se.Ast.node with
+    | Ast.Value (Ast.VString s) | Ast.Value (Ast.VSymbol s) | Ast.Var s -> Some (Ast.Utils.strip_dollar s)
+    | _ -> None
+  in
+  let parse_col name (ce : Ast.expr) : Ast.column_contract option =
+    match ce.Ast.node with
+    | Ast.Call { fn = { node = Ast.Var "col"; _ }; args } ->
+        let pos = List.filter_map (fun (k, v) -> if k = None then Some v else None) args in
+        let named k = List.find_map (fun (ko, v) -> if ko = Some k then Some v else None) args in
+        let ty_opt = match named "type" with Some t -> Some t | None -> List.nth_opt pos 0 in
+        (match Option.bind ty_opt parse_str with
+         | None -> None
+         | Some raw_ty ->
+             (match Contract.normalize_type raw_ty with
+              | Error _ -> None
+              | Ok cc_type ->
+                  let cc_na_allowed = Option.value ~default:true (Option.bind (named "na_allowed") parse_bool) in
+                  let cc_unique = Option.value ~default:false (Option.bind (named "unique") parse_bool) in
+                  let cc_min = Option.bind (named "min") parse_num in
+                  let cc_max = Option.bind (named "max") parse_num in
+                  let cc_in_set =
+                    match named "in_set" with
+                    | Some { node = Ast.ListLit items; _ } ->
+                        Some (List.filter_map (fun (_, v) ->
+                          match v.Ast.node with
+                          | Ast.Value (Ast.VString s) -> Some s
+                          | Ast.Value (Ast.VInt i) -> Some (string_of_int i)
+                          | Ast.Value (Ast.VFloat f) -> Some (Printf.sprintf "%.15g" f)
+                          | Ast.Value (Ast.VBool b) -> Some (string_of_bool b)
+                          | _ -> None) items)
+                    | _ -> None
+                  in
+                  Some { Ast.cc_name = name; cc_type; cc_na_allowed; cc_min; cc_max; cc_in_set; cc_unique }))
+    | _ -> None
+  in
+  let parse_inv (ie : Ast.expr) : Ast.contract_invariant option =
+    match ie.Ast.node with
+    | Ast.Call { fn = { node = Ast.Var kind; _ }; args } ->
+        let pos = List.filter_map (fun (k, v) -> if k = None then Some v else None) args in
+        let named k = List.find_map (fun (ko, v) -> if ko = Some k then Some v else None) args in
+        let dep_opt idx =
+          let expr_opt = match named "from" with Some x -> Some x | None -> List.nth_opt pos idx in
+          Option.bind expr_opt parse_str
+        in
+        (match kind with
+         | "row_count_preserved" -> Some (Ast.InvRowCountPreserved { from_node = dep_opt 0 })
+         | "keys_subset_of" ->
+             (match Option.bind (match named "col" with Some x -> Some x | None -> List.nth_opt pos 1) parse_str with
+              | Some col -> Some (Ast.InvKeysSubsetOf { from_node = dep_opt 0; col })
+              | None -> None)
+         | "nrow_between" ->
+             let min_rows = Option.bind (match named "min" with Some x -> Some x | None -> List.nth_opt pos 0) parse_int in
+             let max_rows = Option.bind (match named "max" with Some x -> Some x | None -> List.nth_opt pos 1) parse_int in
+             if min_rows = None && max_rows = None then None else Some (Ast.InvNrowBetween { min_rows; max_rows })
+         | "ncol_between" ->
+             let min_cols = Option.bind (match named "min" with Some x -> Some x | None -> List.nth_opt pos 0) parse_int in
+             let max_cols = Option.bind (match named "max" with Some x -> Some x | None -> List.nth_opt pos 1) parse_int in
+             if min_cols = None && max_cols = None then None else Some (Ast.InvNcolBetween { min_cols; max_cols })
+         | "monotonic" ->
+             let col_opt = Option.bind (match named "col" with Some x -> Some x | None -> List.nth_opt pos 0) parse_str in
+             let dir = Option.value ~default:"asc" (Option.map String.lowercase_ascii (Option.bind (match named "direction" with Some x -> Some x | None -> List.nth_opt pos 1) parse_str)) in
+             (match col_opt with
+              | Some col when dir = "asc" || dir = "desc" -> Some (Ast.InvMonotonic { col; direction = dir })
+              | _ -> None)
+         | "col_compare" ->
+             let l = Option.bind (match named "left" with Some x -> Some x | None -> List.nth_opt pos 0) parse_str in
+             let o = Option.bind (match named "op" with Some x -> Some x | None -> List.nth_opt pos 1) parse_str in
+             let r = Option.bind (match named "right" with Some x -> Some x | None -> List.nth_opt pos 2) parse_str in
+             (match l, o, r with
+              | Some left, Some (("==" | "!=" | "<" | "<=" | ">" | ">=") as op), Some right ->
+                  Some (Ast.InvColCompare { left; op; right })
+              | _ -> None)
+         | _ -> None)
+    | _ -> None
+  in
+  match e.Ast.node with
+  | Ast.Var name -> List.assoc_opt name env_contracts
+  | Ast.Call { fn = { node = Ast.Var "contract"; _ }; args } ->
+      let named k = List.find_map (fun (ko, v) -> if ko = Some k then Some v else None) args in
+      let c_columns =
+        match named "columns" with
+        | Some { node = Ast.ListLit items; _ } ->
+            List.filter_map (fun (ko, v) ->
+              match ko with
+              | Some col_name -> parse_col (Ast.Utils.strip_dollar col_name) v
+              | None -> None) items
+        | Some { node = Ast.DictLit pairs; _ } ->
+            List.filter_map (fun (col_name, v) ->
+              parse_col (Ast.Utils.strip_dollar col_name) v) pairs
+        | _ -> []
+      in
+      let c_invariants =
+        match named "invariants" with
+        | Some { node = Ast.ListLit items; _ } ->
+            List.filter_map (fun (_, v) -> parse_inv v) items
+        | _ -> []
+      in
+      let c_policy =
+        match Option.bind (named "policy") parse_str with
+        | Some ps -> (match Contract.policy_of_string ps with Ok p -> p | Error _ -> Ast.PolicyStrict)
+        | None -> Ast.PolicyStrict
+      in
+      let c_name = Option.bind (named "name") parse_str in
+      Some { Ast.c_name; c_columns; c_invariants; c_policy }
+  | _ -> None
+
+let contract_diagnostics_of_program ~filename (program : Ast.program) : Diagnostics.diagnostic list =
+  let node_runtime = function
+    | "rn" -> Some "R" | "pyn" -> Some "Python" | "jln" -> Some "Julia"
+    | "qn" -> Some "Quarto" | "shn" -> Some "sh" | "node" -> Some "T"
+    | _ -> None
+  in
+  let env_contracts = ref [] in
+  let diags = ref [] in
+  List.iter (fun (s : Ast.stmt) ->
+    match s.Ast.node with
+    | Ast.Assignment { name; expr; _ } ->
+        (match lsp_contract_of_expr !env_contracts expr with
+         | Some c -> env_contracts := (name, c) :: !env_contracts
+         | None -> ());
+        (match expr.Ast.node with
+         | Ast.PipelineDef node_defs ->
+             let exprs = ref [] and deps = ref [] and runtimes = ref [] in
+             let in_cs = ref [] and out_cs = ref [] in
+             List.iter (fun (nname, nexpr) ->
+               let rt, nd, n_in, n_out, cmd_expr =
+                 match nexpr.Ast.node with
+                 | Ast.Call { fn = { node = Ast.Var ctor; _ }; args } when node_runtime ctor <> None ->
+                     let default_rt = Option.value ~default:"T" (node_runtime ctor) in
+                     let named k = List.find_map (fun (ko, v) -> if ko = Some k then Some v else None) args in
+                     let rt =
+                       match named "runtime" with
+                       | Some { node = Ast.Value (Ast.VString r) | Ast.Value (Ast.VSymbol r) | Ast.Var r; _ } -> r
+                       | _ -> default_rt
+                     in
+                     let nd =
+                       match named "deps" with
+                       | Some { node = Ast.ListLit items; _ } ->
+                           List.filter_map (fun (_, v) ->
+                             match v.Ast.node with
+                             | Ast.Var d | Ast.Value (Ast.VSymbol d) | Ast.Value (Ast.VString d) -> Some d
+                             | _ -> None) items
+                       | _ -> []
+                     in
+                     let n_out = Option.bind (named "out_contract") (lsp_contract_of_expr !env_contracts) in
+                     let n_in =
+                       match named "in_contract" with
+                       | Some { node = Ast.ListLit items; _ } ->
+                           List.filter_map (fun (ko, v) ->
+                             match lsp_contract_of_expr !env_contracts v with
+                             | Some c -> Some (ko, c)
+                             | None -> None) items
+                       | Some { node = Ast.DictLit pairs; _ } ->
+                           List.filter_map (fun (k, v) ->
+                             match lsp_contract_of_expr !env_contracts v with
+                             | Some c -> Some (Some k, c)
+                             | None -> None) pairs
+                       | Some other ->
+                           (match lsp_contract_of_expr !env_contracts other with
+                            | Some c -> [(None, c)]
+                            | None -> [])
+                       | None -> []
+                     in
+                     let cmd_expr = Option.value ~default:nexpr (named "command") in
+                     (rt, nd, n_in, n_out, cmd_expr)
+                 | _ -> ("T", [], [], None, nexpr)
+               in
+               exprs := (nname, cmd_expr) :: !exprs;
+               deps := (nname, nd) :: !deps;
+               runtimes := (nname, rt) :: !runtimes;
+               in_cs := (nname, n_in) :: !in_cs;
+               out_cs := (nname, n_out) :: !out_cs
+             ) node_defs;
+             let has_any_contract =
+               List.exists (fun (_, cs) -> cs <> []) !in_cs
+               || List.exists (fun (_, co) -> co <> None) !out_cs
+             in
+             if has_any_contract then begin
+               let p : Ast.pipeline_result = {
+                 p_nodes = [];
+                 p_exprs = List.rev !exprs;
+                 p_deps = List.rev !deps;
+                 p_imports = [];
+                 p_runtimes = List.rev !runtimes;
+                 p_serializers = [];
+                 p_deserializers = [];
+                 p_env_vars = [];
+                 p_args = [];
+                 p_shells = [];
+                 p_shell_args = [];
+                 p_functions = [];
+                 p_includes = [];
+                 p_noops = [];
+                 p_scripts = [];
+                 p_explicit_deps = [];
+                 p_node_diagnostics = [];
+                 p_has_patterns = false;
+                 p_patterns = [];
+                 p_iterations = [];
+                 p_flakes = [];
+                 p_in_contracts = List.rev !in_cs;
+                 p_out_contracts = List.rev !out_cs;
+                 p_provenance = [];
+               } in
+               let cm_diags =
+                 Schema_check.check_pipeline_schemas ~file:filename p
+                 |> List.filter (fun (d : Diagnostics.diagnostic) ->
+                      d.diag_error_class = Diagnostics.Contract_mismatch)
+               in
+               diags := !diags @ cm_diags
+             end
+         | _ -> ())
+    | _ -> ()
+  ) program;
+  !diags
+
 let static_diagnostics_of_program ~filename (program : Ast.program) : Diagnostics.diagnostic list =
   Check_utils.dead_inspect_diagnostics program filename
   @ Check_utils.read_log_string_diagnostics program filename
+  @ contract_diagnostics_of_program ~filename program
 
 let diagnostic_of_invalid_type_decl ~filename msg (pos : Lexing.position) : Diagnostics.diagnostic =
   let loc : Ast.source_location = {
@@ -303,6 +543,76 @@ let escape_inline_code s =
   ) s;
   Buffer.contents b
 
+let format_evidence_lines (ev_json : Yojson.Safe.t) : string list =
+  match ev_json with
+  | `Assoc pairs ->
+      let status = Option.value ~default:"unknown" (Artifact_meta.assoc_str "status" pairs) in
+      let authority = Artifact_meta.assoc_str "authority" pairs in
+      let policy = Artifact_meta.assoc_str "policy" pairs in
+      let total = ref 0 in
+      let passed = ref 0 in
+      let first_fail = ref None in
+      let record_check = function
+        | `Assoc cp ->
+            incr total;
+            let ok = match List.assoc_opt "passed" cp with Some (`Bool b) -> b | _ -> false in
+            if ok then incr passed
+            else if !first_fail = None then
+              first_fail := Artifact_meta.assoc_str "message" cp
+        | _ -> ()
+      in
+      let record_ver = function
+        | `Assoc vp ->
+            (match List.assoc_opt "checks" vp with
+             | Some (`List cs) -> List.iter record_check cs
+             | _ -> ())
+        | _ -> ()
+      in
+      (match List.assoc_opt "inputs" pairs with
+       | Some (`List ins) ->
+           List.iter (function
+             | `Assoc ip ->
+                 (match List.assoc_opt "verification" ip with
+                  | Some v -> record_ver v
+                  | None -> ())
+             | _ -> ()) ins
+       | _ -> ());
+      (match List.assoc_opt "output" pairs with
+       | Some (`Assoc op) ->
+           (match List.assoc_opt "verification" op with
+            | Some v -> record_ver v
+            | None -> ())
+       | _ -> ());
+      (match List.assoc_opt "invariants" pairs with
+       | Some (`List invs) -> List.iter record_check invs
+       | _ -> ());
+      let details =
+        let parts = ref [] in
+        (match List.assoc_opt "trust" pairs with
+         | Some (`Assoc tp) ->
+             let rt = Artifact_meta.assoc_str "runtime" tp in
+             let rv = Artifact_meta.assoc_str "runtime_version" tp in
+             (match rt, rv with
+              | Some r, Some v -> parts := (Printf.sprintf "via `%s %s`" r v) :: !parts
+              | Some r, None -> parts := (Printf.sprintf "via `%s`" r) :: !parts
+              | _ -> ())
+         | _ -> ());
+        (match authority with Some a -> parts := ("`" ^ a ^ "`") :: !parts | None -> ());
+        (match policy with Some p -> parts := ("policy `" ^ p ^ "`") :: !parts | None -> ());
+        if !total > 0 then
+          parts := (Printf.sprintf "%d/%d checks passed" !passed !total) :: !parts;
+        match List.rev !parts with
+        | [] -> ""
+        | ps -> " (" ^ String.concat ", " ps ^ ")"
+      in
+      let lines = [Printf.sprintf "- **Contract**: `%s`%s" status details] in
+      (match !first_fail with
+       | Some msg when status = "unverified" ->
+           lines @ [Printf.sprintf "- **Contract Note**: `%s`" (escape_inline_code msg)]
+       | Some msg -> lines @ [Printf.sprintf "- **Contract Failure**: `%s`" (escape_inline_code msg)]
+       | None -> lines)
+  | _ -> []
+
 let artifact_hover_markdown ~file_path ~node_name : string option =
   let dir = Filename.dirname file_path in
   let parent = Filename.dirname dir in
@@ -334,6 +644,9 @@ let artifact_hover_markdown ~file_path ~node_name : string option =
        | Some p ->
            (match Artifact_meta.read_meta_assoc_of_artifact p with
             | Some mp -> lines := !lines @ format_meta_lines mp
+            | None -> ());
+           (match Artifact_meta.read_evidence_json_of_artifact p with
+            | Some ev -> lines := !lines @ format_evidence_lines ev
             | None -> ())
        | None -> ());
       Some (String.concat "\n" !lines)

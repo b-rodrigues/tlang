@@ -741,6 +741,79 @@ let run_tests pass_count fail_count failures _eval_string eval_string_env test =
   end else begin
     record_failure "  FAILURE build log entries carry source and script fields\n"
   end;
+  (* Root-cause failure classification must ignore Pending/Building/Skipped
+     nodes left behind by --failfast. *)
+  let root_cause_ok =
+    let is_failed_check =
+      Builder_internal.is_failed_status (Some "Errored")
+      && Builder_internal.is_failed_status (Some "SoftFailed")
+      && not (Builder_internal.is_failed_status (Some "Completed"))
+      && not (Builder_internal.is_failed_status (Some "Cached"))
+      && not (Builder_internal.is_failed_status (Some "Pending"))
+      && not (Builder_internal.is_failed_status (Some "Building"))
+      && not (Builder_internal.is_failed_status (Some "Skipped"))
+      && not (Builder_internal.is_failed_status None)
+    in
+    let failfast_statuses = [
+      ("data", "Completed");
+      ("model_skl", "Completed");
+      ("model_sgd", "Completed");
+      ("pred_skl_t", "Building");
+      ("pred_sgd_t", "Errored");
+    ] in
+    let failfast_deps = [
+      ("model_skl", ["data"]);
+      ("model_sgd", ["data"]);
+      ("pred_skl_t", ["model_skl"]);
+      ("pred_sgd_t", ["model_sgd"]);
+    ] in
+    let failfast_rc =
+      Builder_internal.compute_root_causes
+        ~is_failed:(fun n -> Builder_internal.is_failed_status (List.assoc_opt n failfast_statuses))
+        ~deps_of:(fun n -> match List.assoc_opt n failfast_deps with Some d -> d | None -> [])
+        (List.map fst failfast_statuses)
+    in
+    let pending_statuses = [
+      ("a", "Completed");
+      ("b", "Pending");
+      ("c", "Errored");
+    ] in
+    let pending_rc =
+      Builder_internal.compute_root_causes
+        ~is_failed:(fun n -> Builder_internal.is_failed_status (List.assoc_opt n pending_statuses))
+        ~deps_of:(fun _ -> [])
+        ["a"; "b"; "c"]
+    in
+    let chain_statuses = [
+      ("a", "Errored");
+      ("b", "SoftFailed");
+      ("c", "SoftFailed");
+    ] in
+    let chain_deps = [("b", ["a"]); ("c", ["a"])] in
+    let chain_rc =
+      Builder_internal.compute_root_causes
+        ~is_failed:(fun n -> Builder_internal.is_failed_status (List.assoc_opt n chain_statuses))
+        ~deps_of:(fun n -> match List.assoc_opt n chain_deps with Some d -> d | None -> [])
+        ["a"; "b"; "c"]
+    in
+    let indep_statuses = [("a", "Errored"); ("b", "SoftFailed"); ("c", "Pending")] in
+    let indep_rc =
+      Builder_internal.compute_root_causes
+        ~is_failed:(fun n -> Builder_internal.is_failed_status (List.assoc_opt n indep_statuses))
+        ~deps_of:(fun _ -> [])
+        ["a"; "b"; "c"]
+    in
+    is_failed_check
+    && failfast_rc = ["pred_sgd_t"]
+    && pending_rc = ["c"]
+    && chain_rc = ["a"]
+    && indep_rc = ["a"; "b"]
+  in
+  if root_cause_ok then begin
+    incr pass_count; Printf.printf "  SUCCESS root cause classification ignores Pending/Building/Skipped nodes\n"
+  end else begin
+    record_failure "  FAILURE root cause classification ignores Pending/Building/Skipped nodes\n"
+  end;
   (* Clean up any stale logs from previous runs to avoid picking up mock logs *)
   let _ = try
     if Sys.file_exists "_pipeline" then

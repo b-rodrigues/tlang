@@ -72,6 +72,19 @@ let restore entries =
   Hashtbl.clear registry;
   List.iter (fun (k, v) -> Hashtbl.add registry k v) entries
 
+(** Convert a source file path to a repo-relative path starting at [src/] when
+    possible so generated [help/docs.json] stays reproducible across checkouts. *)
+let to_repo_relative_path path =
+  let parts = String.split_on_char '/' path in
+  let rec find_src = function
+    | [] -> None
+    | "src" :: rest -> Some (String.concat "/" ("src" :: rest))
+    | _ :: rest -> find_src rest
+  in
+  match find_src parts with
+  | Some rel -> rel
+  | None -> path
+
 (** Save all currently registered documentation entries to a JSON file.
     
     @param filename The destination file path. *)
@@ -81,8 +94,16 @@ let to_json_file filename =
      builtins here either (help() resolves by name). *)
   let entries =
     List.filter (fun e -> e.is_export) (get_all ())
+    |> List.map (fun e -> { e with source_path = to_repo_relative_path e.source_path })
+    |> List.sort (fun a b ->
+         let c = String.compare a.name b.name in
+         if c <> 0 then c else String.compare a.source_path b.source_path)
   in
-  let json = "{\"docs\": [" ^ (String.concat ", " (List.map doc_entry_to_json entries)) ^ "]}" in
+  let json =
+    "{\n\"docs\": [\n  "
+    ^ String.concat ",\n  " (List.map doc_entry_to_json entries)
+    ^ "\n]\n}\n"
+  in
   let chan = open_out filename in
   Fun.protect
     ~finally:(fun () -> close_out_noerr chan)

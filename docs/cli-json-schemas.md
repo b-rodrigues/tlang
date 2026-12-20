@@ -43,7 +43,27 @@ Fix kinds: `rename_column`, `add_node_arg`, `rename_node`, `replace_text`, `sugg
 * `t diff --json`: `{ schema_version: "1", status, phase: "diff", build_a, build_b, summary, nodes }`. Nodes have `name`, `status`, `class_a`, `class_b`, `reasons`, `affected`, plus `hash` or `hash_a`/`hash_b`. Exit 0 = done. Exit 1 = no logs or compute error.
 * `t test --json`: `{ schema_version: "1", status: "passed"|"failed", total, passed, failed, duration_ms, results }`. Results have `file`, `status`, `duration_ms`, `error`. Exit 0 = all passed. Exit 1 = some failed.
 * `t run --json`: NDJSON. First event is `run_started` with `schema_version`. Then `node_completed`, `node_failed`, `node_skipped`. Last event is `run_finished` with `status`. Exit 0 = success. Exit 1 = build or runtime error.
-* `t provenance --format json`: `{ schema_version: "1.0", target, project, flake_inputs, pipeline }`. Project contains `name`, `version`, `authors`, `license`. Pipeline entries contain `name`, `runtime`, `serializer`, `status`, `duration_s`, `output_path`, `command_type`, `deps`, `meta`. Exit 0 = success. Exit 1 = error.
+* `t provenance --format json`: `{ schema_version: "1.0", target, project, flake_inputs, pipeline }`. Project contains `name`, `version`, `authors`, `license`. Pipeline entries contain `name`, `runtime`, `serializer`, `status`, `duration_s`, `output_path`, `command_type`, `deps`, `meta`, and (when present) `contract_evidence`. Exit 0 = success. Exit 1 = error.
+* `t verify`: verifies tabular artifacts against contract JSON files (`--node`, `--runtime`, `--phase pre|post|all`, `--pre-evidence`, `--out-contract`, `--artifact`, `--in-contract DEP=FILE`, `--dep DEP=PATH`, `--format`, `--max-bytes`, `--redact-samples`, `--proofs FILE`, `--output|-o`; defaults `--max-bytes` from `T_VERIFY_MAX_BYTES` or `64 MiB`, and `--redact-samples` from `T_VERIFY_REDACT_SAMPLES`). Writes `evidence.json`:
+
+```
+{
+  "schema_version": "1.0",
+  "node": string,
+  "policy": "strict" | "soft" | "warn" | "assume",
+  "status": "pass" | "fail" | "unverified",
+  "authority": "t_verified" | "runtime_verified" | "proven" | "assumed",
+  "proven_claims": [ string ], // optional; emitted when --proofs lists static claims
+  "trust": { "runtime": string, "runtime_version": string, "packages": { [pkg]: string } }, // optional; emitted by companion-package runtime hooks
+  "inputs": [ { "node": string, "contract": Contract, "verification": Verification } ],
+  "output": { "contract": Contract|null, "verification": Verification|null },
+  "invariants": [ CheckEntry ]
+}
+```
+
+Verification: `{ "status": "pass"|"fail"|"unverified", "authority": string, "checks": [ CheckEntry ] }`.
+CheckEntry: `{ "name": string, "passed": bool, "message": string, "expected": string|null, "actual": string|null }`.
+Exit 0 = pass, `unverified` (`assume` or `artifact_too_large` size cap), `warn`, or `soft` (writes a `VError` artifact and replaces stale `meta`). Exit 1 = `strict` failure or invalid arguments.
 
 ## Rules
 

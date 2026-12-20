@@ -1,15 +1,21 @@
 <!DOCTYPE html>
-<html xmlns="http://www.w3.org/1999/xhtml" lang="" xml:lang="">
+<html xmlns="http://www.w3.org/1999/xhtml">
 <head>
   <meta charset="utf-8" />
-  <meta name="generator" content="pandoc" />
+  <meta name="generator" content="pandoc 3.11" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=yes" />
   <title>T Programming Language - changelog</title>
   <style>
-    code{white-space: pre-wrap;}
+    /* Default styles provided by pandoc.
+    ** See https://pandoc.org/MANUAL.html#variables-for-html for config info.
+    */
     span.smallcaps{font-variant: small-caps;}
-    div.columns{display: flex; gap: min(4vw, 1.5em);}
-    div.column{flex: auto; overflow-x: auto;}
+    div.columns{display: flex; gap: 1.5em;}
+    div.column{flex: auto;}
+    @media screen {
+    div.columns{gap: min(4vw, 1.5em);}
+    div.column{overflow-x: auto;}
+    }
     div.hanging-indent{margin-left: 1.5em; text-indent: -1.5em;}
     /* The extra [class] is a hack that increases specificity enough to
        override a similar rule in reveal.js */
@@ -20,7 +26,6 @@
       margin: 0 0.8em 0.2em -1.6em;
       vertical-align: middle;
     }
-    .display.math{display: block; text-align: center; margin: 0.5rem auto;}
   </style>
   <link rel="stylesheet" href="style.css" />
 </head>
@@ -34,32 +39,206 @@
 </nav>
 <div class="container">
 <h1 id="changelog">Changelog</h1>
-<h2 id="section">[0.57.0] - 2026-12-04</h2>
+<h2 id="unreleased">[Unreleased]</h2>
 <h3 id="new-features">New features</h3>
 <ul>
-<li><strong>Julia 1.13 toolchain (<code>julia-bin</code>)</strong>:
-the development shell and all generated project, package, and pipeline
+<li><strong>Node-level contracts and verification
+(<code>contract</code>, <code>col</code>, <code>contract_to_json</code>,
+<code>contract_check</code>, <code>t verify</code>)</strong>:
+<ul>
+<li><strong>First-class contracts</strong>: Declare column guarantees
+(<code>type</code>, <code>na_allowed</code>, <code>unique</code>,
+numeric <code>min</code>/<code>max</code>, <code>in_set</code>) and
+invariants (<code>row_count_preserved</code>,
+<code>keys_subset_of</code>, <code>nrow_between</code>,
+<code>ncol_between</code>, <code>monotonic</code>,
+<code>col_compare</code>) with <code>contract(...)</code> and
+<code>col(...)</code>, and attach them to <code>node</code>,
+<code>rn</code>, <code>pyn</code>, <code>jln</code>, <code>qn</code>,
+and <code>shn</code> via <code>out_contract</code> and
+<code>in_contract</code>. Types normalize to <code>"int"</code>,
+<code>"double"</code>, <code>"string"</code>, <code>"bool"</code>,
+<code>"date"</code>, and <code>"datetime"</code>.
+<code>nrow_between</code> and <code>ncol_between</code> validate
+non-negative ordered bounds (accepting integral floats such as
+<code>1e6</code>). <code>monotonic</code> and <code>col_compare</code>
+compare 64-bit integers directly without float64 precision loss, skip
+<code>NA</code>, and report <code>NaN</code> violations.</li>
+<li><strong>Static compatibility checks and proofs
+(<code>t check --schema</code>, <code>contract_proofs</code>)</strong>:
+Checks producer/consumer contract entailment across the DAG
+(<code>contract_mismatch</code> diagnostics in the <code>schema</code>
+phase) before any Nix build, validates that <code>in_contract</code> and
+invariant <code>from</code> entries name direct dependencies, rejects
+relational invariants inside <code>in_contract</code>, validates
+<code>monotonic</code>/<code>col_compare</code> column names against
+declared <code>out_contract</code> columns, checks native T
+<code>out_contract</code> declarations against statically inferred
+schemas, propagates <code>out_contract</code> schemas to downstream
+nodes, and checks <code>in_contract</code> requirements against inferred
+producer schemas when no <code>out_contract</code> is set.
+<code>contract_proofs(p)</code> reports claims statically proven over
+pure <code>colcraft</code> pipe chains
+(<code>authority = "proven"</code>) versus those requiring runtime
+verification.</li>
+<li><strong>T-owned artifact verification
+(<code>t verify</code>)</strong>: Verifies Arrow IPC file and stream
+formats, Parquet, CSV, and JSON artifacts directly inside Nix node
+derivations using <code>tBin</code> (no extra R, Python, or Julia
+dependencies required), writing <code>$out/contract.json</code> and
+<code>$out/evidence.json</code> sidecars with split
+<code>&lt;node&gt;__contract_pre</code>,
+<code>&lt;node&gt;__unverified</code>, and <code>&lt;node&gt;</code>
+derivations so editing <code>out_contract</code> never re-runs node
+compute. Supports <code>--phase pre|post|all</code> (validated),
+<code>--pre-evidence</code> merging with recomputed top-level
+<code>status</code>/<code>authority</code>, <code>--max-bytes</code> /
+<code>T_VERIFY_MAX_BYTES</code> (default <code>64 MiB</code>, reporting
+oversized artifacts as <code>status = "unverified"</code> with
+<code>artifact_too_large</code>), <code>--redact-samples</code> /
+<code>T_VERIFY_REDACT_SAMPLES</code> (omitting offending sample values
+from evidence and provenance bundles), and explicit rejection of
+unsupported binary formats (gzip/RDS, Python pickle, T default binary
+serialization, unknown binaries). Listed in top-level
+<code>t --help</code> and documented in
+<code>docs/cli-json-schemas.md</code>.</li>
+<li><strong>Enforcement policies</strong>: Supports
+<code>"strict"</code> (default; fails the Nix derivation),
+<code>"soft"</code> (writes a <code>VError</code> JSON artifact with
+<code>code = "AssertionError"</code> and
+<code>context.kind = "ContractError"</code>, replacing stale
+<code>meta</code> and skipping the node body on pre-step failure),
+<code>"warn"</code> (logs warnings, appends <code>ContractWarning</code>
+entries to <code>$out/warnings</code>, records
+<code>"status": "fail"</code> with <code>"policy": "warn"</code> in
+evidence, and continues), and <code>"assume"</code> (skips runtime
+checks and invariants, recording <code>"status": "unverified"</code> and
+<code>"authority": "assumed"</code>).</li>
+<li><strong>Introspection, LSP, and provenance</strong>:
+<code>explain(p.node)</code> exposes <code>contract_evidence</code> as
+structured T data (<code>NA</code> when absent).
+<code>pipeline_overview()</code> and
+<code>pipeline_overview_markdown()</code> add a <code>contract</code>
+status column (<code>pass</code>, <code>fail</code>,
+<code>unverified</code>, <code>declared</code>, or <code>NA</code>).
+<code>t-lsp</code> hover renders contract evidence (including
+<code>runtime_verified</code> <code>trust</code> runtime/version and
+<code>unverified</code> notes) plus hover docs for
+<code>in_contract</code> and <code>out_contract</code>.
+<code>contract_check(df, contract)</code> runs shared
+<code>Contract.verify_table_full</code> in the REPL (materializing lazy
+frames and explicitly marking skipped relational invariants as
+<code>unverified</code>). <code>t provenance</code> /
+<code>t_provenance()</code> embeds per-node contract evidence in JSON
+(<code>contract_evidence</code>), RO-Crate
+(<code>contractEvidence</code>), and CycloneDX SBOM
+(<code>tlang:contract_evidence</code>) manifests when
+<code>include_meta = true</code>.</li>
+<li><strong>Runtime hooks for opaque objects (Stage 5)</strong>:
+<code>py-package</code>, <code>r-package</code>, and
+<code>jl-package</code> export <code>verify_object</code>,
+<code>write_evidence</code>, and <code>read_evidence</code> (zero new
+dependencies), emitting canonical <code>evidence.json</code> with
+<code>authority = "runtime_verified"</code> and a <code>trust</code>
+block recording runtime and installed package versions.</li>
+<li><strong><code>propcraft</code> contract data generation
+(<code>contract_to_gen_spec</code>,
+<code>contract_gen_df</code>)</strong>: Converts contracts into
+<code>prop_gen_df</code> specs and synthesizes contract-satisfying Arrow
+DataFrames (with optional deterministic <code>seed</code> and explicit
+errors for unsatisfiable constraints).</li>
+<li><strong>Reproducible <code>help/docs.json</code></strong>:
+<code>t doc</code> now writes sorted entries one per line with
+repo-relative <code>src/</code> paths instead of absolute local
+paths.</li>
+<li><strong>Pipeline algebra support</strong>: <code>rename_node</code>,
+<code>swap</code>, <code>rewire</code>, <code>pipeline_of</code>,
+<code>chain</code>, <code>parallel</code>, <code>union</code>,
+<code>difference</code>, <code>intersect</code>, <code>patch</code>,
+<code>filter_node</code>, <code>select_node</code>,
+<code>arrange_node</code>, and dynamic branching
+(<code>expand_pipeline</code>) preserve and rewrite contract
+references.</li>
+<li><strong>Unified foreign DataFrame metadata</strong>:
+<code>r_save_meta</code>, <code>py_save_meta</code>, and
+<code>jl_save_meta</code> now emit <code>columns</code>,
+<code>dtypes</code>, and <code>na_counts</code> alongside
+<code>features</code> for compatibility.
+<code>t check --schema --hydrate-foreign</code> reads
+<code>columns</code> or <code>features</code> and parses
+<code>dtypes</code> as either an R object map or a Python/Julia
+array.</li>
+<li><strong>Documentation</strong>: Added <a
+href="node-contracts.html">Node-Level Contracts and Verification</a> and
+updated <a href="node-contracts-design.html">node-contracts-design.md</a>,
+<a href="api-reference.html">api-reference.md</a>, <a
+href="index.html">index.md</a>, <code>README.md</code>, and
+<code>summary.md</code>.</li>
+</ul></li>
+</ul>
+<h3 id="fixes">Fixes</h3>
+<ul>
+<li><strong>Contract checking correctness</strong>: Fixed
+<code>verify_table</code> so <code>unique</code>,
+<code>min</code>/<code>max</code>, and <code>in_set</code> checks run
+even when <code>na_allowed = true</code>. Recomputed top-level
+<code>status</code> and <code>authority</code> after merging
+<code>--pre-evidence</code> inputs. Enforced
+<code>producer ⊆ consumer</code> for <code>in_set</code> entailment,
+preserved JSON integers as <code>int</code> rather than coercing to
+<code>double</code>, kept single-row JSON objects with list fields from
+turning into column maps, handled <code>ArrowNA</code> columns clearly,
+formatted float <code>in_set</code> values with <code>%.15g</code>,
+validated <code>schema_version</code>, rejected <code>NaN</code> values
+and non-finite/non-numeric <code>min</code>/<code>max</code> bounds,
+rejected extra positional arguments to <code>col(...)</code>, preserved
+existing node <code>VError</code> artifacts during post-step
+verification, and stopped user bindings named
+<code>col</code>/<code>contract</code> from being shadowed by the
+special forms.</li>
+<li><strong>Nix and foreign metadata hygiene</strong>: Removed extra
+blank lines for nodes without contracts (so uncontracted derivation
+hashes stay unchanged), matched contract injection markers uniquely from
+the edges, escaped embedded contract JSON for Nix indented strings
+(<code>${...}</code> and <code>'</code>), kept custom-flake variable
+rewriting out of contract JSON, ran the pre-verification step after
+<code>chmod</code> and dependency exports, passed <code>--dep</code> for
+invariant-only <code>out_contract</code>s, removed the Python
+<code>to_pandas()</code> fallback copy in <code>_tlang_df_meta</code>,
+fixed Julia <code>jl_save_meta</code> dtype helper syntax and
+case-insensitive matching, and mapped PyArrow
+<code>date32</code>/<code>date64</code> to <code>"date"</code>.</li>
+<li><strong>Cache invalidation notice</strong>: Updating
+<code>r_save_meta</code>, <code>py_save_meta</code>, and
+<code>jl_save_meta</code> changes the derivation hash of existing R,
+Python, and Julia pipeline nodes, so cached foreign node builds will
+rebuild once on upgrade.</li>
+</ul>
+<h2 id="section">[0.57.0] - 2026-12-04</h2>
+<h3 id="new-features-1">New features</h3>
+<ul>
+<li><strong>Julia 1.13 toolchain (<code>julia-bin</code>)</strong>: the
+development shell and all generated project, package, and pipeline
 flakes now use <code>julia-bin</code> (Julia 1.13) instead of
 <code>julia-lts</code> (1.10, flagged insecure upstream and
 uninstallable without an explicit allowance). Dotted
-<code>version</code> values in <code>tproject.toml</code> resolve to
-the matching versioned attribute (<code>1.13</code> →
+<code>version</code> values in <code>tproject.toml</code> resolve to the
+matching versioned attribute (<code>1.13</code> →
 <code>julia_113</code>). The <code>jl-package</code> manifest pins were
 re-synced to the new depot (JSON 0.21 → 1.13, Parsers 2.8 → 3.0, new
 StructUtils pin).</li>
 <li><strong>Nix snapshot 2026-11-30</strong>:
 <code>rstats-on-nix/nixpkgs</code> moves from 2026-09-23 to 2026-11-30
 with the <code>uv2nix</code> pin refreshed. The Python LightGBM
-packaging on the new snapshot is repaired in-house (sources relocated
-so the wheel ships complete).</li>
+packaging on the new snapshot is repaired in-house (sources relocated so
+the wheel ships complete).</li>
 <li><strong>Temporary Julia ONNX removal</strong>:
 <code>ONNXRunTime</code>/<code>ONNX</code> are out of the dev-shell
 Julia set while <code>microsoft/onnxruntime</code> stays private during
 the upstream supply-chain investigation (its release archives return
 404, so the Julia depot cannot fetch them). Native ONNX scoring and
-Python <code>onnxruntime</code> are unaffected; the packages return
-with a one-line revert once Microsoft restores the
-repository.</li>
+Python <code>onnxruntime</code> are unaffected; the packages return with
+a one-line revert once Microsoft restores the repository.</li>
 <li><strong>Cross-runtime model metrics leaderboard
 (<code>pipeline_metrics</code>,
 <code>pipeline_metrics_markdown</code>)</strong>:
@@ -269,7 +448,7 @@ the new <code>ode</code> kind with time-span and return-code facts;
 GaussianMixtures <code>GMM</code> fits report <code>density</code> with
 component counts.</li>
 </ul>
-<h3 id="fixes">Fixes</h3>
+<h3 id="fixes-1">Fixes</h3>
 <ul>
 <li><strong>Foreign-meta probe accuracy and lazy imports</strong>:
 Python <code>_tlang_dl_meta</code> now inspects
@@ -346,7 +525,7 @@ use PMML, warns when <code>T_JPMML_JAVA</code> is missing and
 <code>java</code> is not on <code>PATH</code>, and names the Nix
 declaration that provides a JVM.</li>
 </ul>
-<h3 id="fixes-1">Fixes</h3>
+<h3 id="fixes-2">Fixes</h3>
 <ul>
 <li><strong>Clearer generic message</strong>:
 <code>Int is not widened to Float in generic T. Convert explicitly.</code></li>
@@ -392,7 +571,7 @@ test <code>inspect_node(x).status</code> instead.
 <code>rebuild_node</code> failures show the last 15 lines plus a
 <code>read_log()</code> pointer instead of a full log dump.</li>
 </ul>
-<h3 id="fixes-2">Fixes</h3>
+<h3 id="fixes-3">Fixes</h3>
 <ul>
 <li><strong>PMML helper jars no longer build from Maven, and are
 committed to the repository</strong>: <code>jpmml-statsmodels</code>
@@ -556,7 +735,7 @@ instead of a bare missing-node error.
 error, so the correct name is visible without listing nodes by
 hand.</li>
 </ul>
-<h3 id="fixes-3">Fixes</h3>
+<h3 id="fixes-4">Fixes</h3>
 <ul>
 <li><strong><code>explain()</code> on builtins is
 deterministic</strong>: argument names no longer depend on whether
@@ -684,7 +863,7 @@ user-defined record to a plain <code>Dict</code> (one entry per field,
 shallow) so record data can cross into foreign node code, where records
 themselves can never go.</li>
 </ul>
-<h3 id="fixes-4">Fixes</h3>
+<h3 id="fixes-5">Fixes</h3>
 <ul>
 <li><strong>Reassignment respects annotations in
 <code>t check</code></strong>: <code>x: Int = 1</code> followed by
@@ -868,7 +1047,7 @@ interpreters — after one <code>direnv allow</code>. Direnv state
 (<code>.direnv/</code>) is git-ignored in new projects and
 packages.</li>
 </ul>
-<h3 id="fixes-5">Fixes</h3>
+<h3 id="fixes-6">Fixes</h3>
 <ul>
 <li><p><strong>Default serializers no longer hang node builds</strong>:
 <code>default</code>/<code>^default</code> serializer/deserializer in T
@@ -1000,7 +1179,7 @@ ends single-source truth. Impure install commands (such as
 <code>R -e 'renv::install(...)'</code>) are never suggested.</li>
 </ul>
 <h2 id="section-7">[0.55.2] - 2026-09-26</h2>
-<h3 id="fixes-6">Fixes</h3>
+<h3 id="fixes-7">Fixes</h3>
 <ul>
 <li><strong>Pipelines with R Git packages build again</strong>: R code
 that loads a package from Git — via <code>renv.lock</code> or via
@@ -1052,7 +1231,7 @@ Vectorized.</li>
 matches CLI <code>t test</code> flags. <code>verbose = true</code>
 prints per-file error details.</li>
 </ul>
-<h3 id="fixes-7">Fixes</h3>
+<h3 id="fixes-8">Fixes</h3>
 <ul>
 <li><strong>Positron R interpreter discovery</strong>: Project R
 environments (<code>r-env</code> in generated <code>flake.nix</code>)
@@ -3500,7 +3679,8 @@ C-based quantile implementations (<code>normal_quantile</code>,
 <code>t_quantile</code>) where tail approximations were incorrect,
 leading to broken confidence intervals. Implemented high-precision
 Acklam’s algorithm for normal quantiles and accurate Cornish-Fisher
-expansion for <span class="math inline"><em>t</em></span>
+expansion for
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>t</mi><annotation encoding="application/x-tex">t</annotation></semantics></math>
 quantiles.</li>
 <li><strong>Test Runner Stability</strong>: Suppressed noisy
 <code>onnxruntime</code> CPU vendor warnings in the golden test suite

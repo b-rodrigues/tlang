@@ -72,6 +72,12 @@ external arrow_read_parquet : string -> nativeint option
 external arrow_read_ipc : string -> nativeint option
   = "caml_arrow_read_ipc"
 
+external arrow_read_ipc_stream : string -> nativeint option
+  = "caml_arrow_read_ipc_stream"
+
+external arrow_write_ipc_stream : nativeint -> string -> bool
+  = "caml_arrow_write_ipc_stream"
+
 external arrow_write_ipc : nativeint -> string -> bool
   = "caml_arrow_write_ipc"
 

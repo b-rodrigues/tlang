@@ -133,6 +133,39 @@ nodes = pipeline_nodes()
 println(nodes)
 ```
 
+## Runtime contract verification
+
+Verify opaque Julia objects (fitted models, arrays, custom structs) that
+`t verify` cannot inspect on disk, and emit canonical `evidence.json`
+(`schema_version = "1.0"`, `authority = "runtime_verified"`) with a `trust`
+block recording Julia and package versions:
+
+```julia
+using tlang
+
+ev = verify_object(
+    model,
+    Dict(
+        "non_empty" => m -> !isempty(m),
+        "expected_len" => m -> Dict(
+            "passed" => length(m) == 2,
+            "message" => "expected 2 parameters",
+            "expected" => 2,
+            "actual" => length(m),
+        ),
+    );
+    node = "fit_jl",
+    policy = "strict",
+    packages = ["JSON"],
+)
+write_evidence(ev, "evidence.json")
+loaded = read_evidence("evidence.json")
+```
+
+Set `policy = "assume"` to skip running checks (`status = "unverified"`,
+`authority = "assumed"`). Exceptions raised inside check functions are captured
+as failed check entries. Missing packages record version `"unknown"`.
+
 ## `Manifest.toml` pins
 
 `Manifest.toml` pins must match the `julia-with-packages` depot in the root

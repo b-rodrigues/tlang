@@ -4144,6 +4144,58 @@ Generates an offline reproducibility and audit bundle from `tproject.toml`, `fla
 
 ---
 
+### `contract(columns = [], invariants = [], policy = "strict", name = NA)`
+
+See [Node-Level Contracts and Verification](node-contracts.md) for the full guide.
+
+Builds a first-class node contract. Attach it to a node with `out_contract = ...` or verify inputs with `in_contract = [dep: ...]`. Columns are declared with `col(...)` and invariants with `row_count_preserved(from = node)` or `keys_subset_of(from = node, col = "id")`. Policies are `"strict"`, `"soft"`, `"warn"`, and `"assume"`.
+
+**Example:**
+
+```t
+clean_contract = contract(
+  columns = [
+    age: col("int", na_allowed = false, min = 0),
+    group: col("string", in_set = ["low", "mid", "high"])
+  ],
+  invariants = [row_count_preserved(from = raw)]
+)
+```
+
+**Returns:** `Contract`
+
+---
+
+### `col(type, na_allowed = true, min = NA, max = NA, in_set = NA, unique = false)`
+
+Builds a column contract used inside `contract(columns = [...])`. Types are normalized to `"int"`, `"double"`, `"string"`, `"bool"`, `"date"`, or `"datetime"`.
+
+**Returns:** `ColSpec`
+
+---
+
+### `contract_to_json(contract)`
+
+Serializes a contract to its canonical deterministic JSON representation.
+
+**Returns:** `String`
+
+---
+
+### `contract_check(df, contract)`
+
+Verifies a DataFrame against a contract using the same T-owned verification engine used inside Nix derivations. Returns a `Dict` with `status` (`"pass"` / `"fail"` / `"unverified"`), `authority` (`"t_verified"` or `"assumed"`), and `checks` (a List of Dicts with `name`, `passed`, `message`, `expected`, and `actual`).
+
+**Returns:** `Dict`
+
+---
+
+### `t verify` (CLI)
+
+Verifies tabular artifacts (Arrow IPC, Parquet, CSV, JSON) against exported contract JSON. Emitted Nix node derivations invoke this automatically, write `$out/contract.json` and `$out/evidence.json`, and fail the derivation when a `strict` contract is violated. `t check --schema` performs static producer/consumer contract entailment and reports `contract_mismatch` diagnostics before any build.
+
+---
+
 ### `is_failed(node)`
 
 Test if a node failed. Returns true for a failed node (`VError`), for a `read_node()` result whose value or diagnostics carry an error, or for an inspect result with status `Errored` or `SoftFailed`. Use after 0.56.1 instead of `is_error(inspect_node(x))`, which is always false. `NA` propagates as `NA`.

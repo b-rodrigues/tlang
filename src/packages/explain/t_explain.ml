@@ -258,6 +258,11 @@ let register ?(ensure_docs=ignore) env =
         "[" ^ String.concat ", " (List.map (fun s -> "\"" ^ s ^ "\"") first)
         ^ Printf.sprintf ", ... +%d more]" (List.length rest)
   in
+  let contract_evidence_of_cn cn =
+    match Artifact_meta.read_evidence_json_of_artifact cn.cn_path with
+    | Some j -> Serialization.yojson_to_value j
+    | None -> VNA NAGeneric
+  in
   let foreign_meta_of_cn cn =
     (* Only foreign runtimes produce a meta sidecar; anything else
        (including built T-native nodes) reports NA. *)
@@ -838,6 +843,7 @@ let register ?(ensure_docs=ignore) env =
           ("dependencies", VList (List.map (fun d -> (None, VString d)) cn.cn_dependencies));
           ("config", config_value);
           ("foreign_meta", foreign_meta_of_cn cn);
+          ("contract_evidence", contract_evidence_of_cn cn);
         ]
     | VNode un ->
         make_explain_dict [

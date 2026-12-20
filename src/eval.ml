@@ -1138,6 +1138,298 @@ and eval_expr (env_ref : environment ref) (expr : Ast.expr) : value =
               | _ -> VList [])
          | _ -> Error.make_error ArityError "enquos() expects no arguments or `...`")
 
+    | Call { fn = { node = Var "col"; _ }; args }
+      when not (Env.mem "col" !env_ref) ->
+        (* col(...) is a special form when no user variable named `col` is in scope,
+           so it can coexist with user variables/functions named `col`. *)
+        let rec eval_args acc = function
+          | [] -> Ok (List.rev acc)
+          | (name, e) :: rest ->
+              (match eval_expr env_ref e with
+               | VError _ as err -> Error err
+               | v -> eval_args ((name, v) :: acc) rest)
+        in
+        (match eval_args [] args with
+         | Error e -> e
+         | Ok evaled -> T_contract.make_col_contract evaled)
+
+    | Call { fn = { node = Var "contract"; _ }; args }
+      when not (Env.mem "contract" !env_ref) ->
+        (* contract(...) is a special form when not shadowed by a user binding:
+           `invariants` reference upstream node names (e.g. row_count_preserved(from = raw))
+           that are not bound in the current scope, so they must be captured symbolically. *)
+        let allowed = [ "columns"; "invariants"; "policy"; "name" ] in
+        let unknown =
+          List.find_map (fun (k, _) ->
+            match k with
+            | Some n when not (List.mem n allowed) -> Some n
+            | None -> Some "(positional)"
+            | Some _ -> None) args
+        in
+        (match unknown with
+         | Some bad ->
+             Error.make_error TypeError
+               (Printf.sprintf "Function `contract` received unknown argument `%s`. Supported named arguments: columns, invariants, policy, name." bad)
+         | None ->
+           let eval_policy () =
+             match List.assoc_opt (Some "policy") args with
+             | None -> Ok PolicyStrict
+             | Some e ->
+                 let raw_res =
+                   match e.node with
+                   | Var s ->
+                       (match Env.find_opt s !env_ref with
+                        | Some (VString v | VSymbol v) -> Ok v
+                        | Some (VError _ as err) -> Error err
+                        | Some other ->
+                            Error (Error.type_error
+                              (Printf.sprintf "Function `contract` expects `policy` to be a String or Symbol, got %s." (Ast.Utils.type_name other)))
+                        | None -> Ok s)
+                   | Value (VString s | VSymbol s) -> Ok s
+                   | _ ->
+                       (match eval_expr env_ref e with
+                        | VString s | VSymbol s -> Ok s
+                        | VError _ as err -> Error err
+                        | other ->
+                            Error (Error.type_error
+                              (Printf.sprintf "Function `contract` expects `policy` to be one of strict, soft, warn, assume, got %s." (Ast.Utils.type_name other))))
+                 in
+                 (match raw_res with
+                  | Error err -> Error err
+                  | Ok s ->
+                      (match Contract.policy_of_string (String.lowercase_ascii (String.trim s)) with
+                       | Ok p -> Ok p
+                       | Error msg -> Error (Error.value_error msg)))
+           in
+           let eval_name () =
+             match List.assoc_opt (Some "name") args with
+             | None -> Ok None
+             | Some e ->
+                 (match eval_expr env_ref e with
+                  | VString s | VSymbol s -> Ok (Some s)
+                  | VError _ as err -> Error err
+                  | other ->
+                      Error (Error.type_error
+                        (Printf.sprintf "Function `contract` expects `name` to be a String or Symbol, got %s." (Ast.Utils.type_name other))))
+           in
+           let eval_columns () =
+             let col_of_value name v =
+               match v with
+               | VColSpec c -> Ok { c with cc_name = name }
+               | VError _ as err -> Error err
+               | other ->
+                   Error (Error.type_error
+                     (Printf.sprintf "Function `contract` expects column `%s` to be built with `col(...)`, got %s."
+                        name (Ast.Utils.type_name other)))
+             in
+             match List.assoc_opt (Some "columns") args with
+             | None -> Ok []
+             | Some { node = ListLit items; _ } ->
+                 let rec go acc = function
+                   | [] -> Ok (List.rev acc)
+                   | (Some col_name, e) :: rest ->
+                       (match eval_expr env_ref e with
+                        | VColSpec c -> go ({ c with cc_name = col_name } :: acc) rest
+                        | other ->
+                            (match col_of_value col_name other with
+                             | Ok c -> go (c :: acc) rest
+                             | Error _ as err -> err))
+                   | (None, _) :: _ ->
+                       Error (Error.type_error "Function `contract` expects every entry in `columns` to be named, e.g. age: col(\"int\").")
+                 in
+                 go [] items
+             | Some e ->
+                 (match eval_expr env_ref e with
+                  | VError _ as err -> Error err
+                  | VColSpec _ ->
+                      Error (Error.type_error "Function `contract` expects `columns` to be a List of named col(...) specs.")
+                  | VList items ->
+                      let rec go acc = function
+                        | [] -> Ok (List.rev acc)
+                        | (Some col_name, v) :: rest ->
+                            (match col_of_value col_name v with
+                             | Ok c -> go (c :: acc) rest
+                             | Error _ as err -> err)
+                        | (None, _) :: _ ->
+                            Error (Error.type_error "Function `contract` expects every entry in `columns` to be named.")
+                      in
+                      go [] items
+                  | VDict pairs ->
+                      let rec go acc = function
+                        | [] -> Ok (List.rev acc)
+                        | (col_name, v) :: rest ->
+                            (match col_of_value col_name v with
+                             | Ok c -> go (c :: acc) rest
+                             | Error _ as err -> err)
+                      in
+                      go [] pairs
+                  | other ->
+                      Error (Error.type_error
+                        (Printf.sprintf "Function `contract` expects `columns` to be a List, got %s." (Ast.Utils.type_name other))))
+           in
+           let eval_invariants_final () =
+             let parse_inv e =
+               match e.node with
+               | Call { fn = { node = Var kind; _ }; args = inv_args } ->
+                   let positional = List.filter_map (fun (k, v) -> if k = None then Some v else None) inv_args in
+                   let named key = List.find_map (fun (k, v) -> if k = Some key then Some v else None) inv_args in
+                   let dep_name_of_expr e =
+                     match e.node with
+                     | Var s -> Ok (Some s)
+                     | Value (VString s) | Value (VSymbol s) ->
+                         let s = Utils.strip_dollar s in
+                         let s = if String.starts_with ~prefix:"^" s then String.sub s 1 (String.length s - 1) else s in
+                         Ok (Some s)
+                     | Value (VNA _) -> Ok None
+                     | _ -> Error (Error.type_error "Function `contract` expects invariant `from` to be a node name symbol or string.")
+                   in
+                   (match kind with
+                    | "row_count_preserved" ->
+                        let from_expr = match named "from" with Some x -> Some x | None -> List.nth_opt positional 0 in
+                        (match from_expr with
+                         | None -> Ok (InvRowCountPreserved { from_node = None })
+                         | Some fe ->
+                             (match dep_name_of_expr fe with
+                              | Ok from_node -> Ok (InvRowCountPreserved { from_node })
+                              | Error _ as err -> err))
+                    | "keys_subset_of" ->
+                        let from_expr = match named "from" with Some x -> Some x | None -> List.nth_opt positional 0 in
+                        let col_expr = match named "col" with Some x -> Some x | None -> List.nth_opt positional 1 in
+                        let col_res =
+                          match col_expr with
+                          | None -> Error (Error.type_error "Invariant `keys_subset_of` requires a `col` argument.")
+                          | Some ce ->
+                              (match ce.node with
+                               | Value (VString s) | Value (VSymbol s) -> Ok s
+                               | _ ->
+                                   (match eval_expr env_ref ce with
+                                    | VString s | VSymbol s -> Ok s
+                                    | other -> Error (Error.type_error (Printf.sprintf "Invariant `keys_subset_of` expects `col` to be a string, got %s." (Ast.Utils.type_name other)))))
+                        in
+                        let from_res = match from_expr with None -> Ok None | Some fe -> dep_name_of_expr fe in
+                        (match from_res, col_res with
+                         | Error e, _ -> Error e
+                         | _, Error e -> Error e
+                         | Ok from_node, Ok col -> Ok (InvKeysSubsetOf { from_node; col }))
+                    | "nrow_between" | "ncol_between" ->
+                        let int_opt key pos_idx =
+                          let expr_opt = match named key with Some x -> Some x | None -> List.nth_opt positional pos_idx in
+                          match expr_opt with
+                          | None -> Ok None
+                          | Some e ->
+                              (match eval_expr env_ref e with
+                               | VInt i -> Ok (Some i)
+                               | VFloat f when Float.is_finite f && Float.is_integer f -> Ok (Some (int_of_float f))
+                               | VNA _ -> Ok None
+                               | other -> Error (Error.type_error (Printf.sprintf "Invariant `%s` expects `%s` to be an Int (or integral Float) or NA, got %s." kind key (Ast.Utils.type_name other))))
+                        in
+                        (match int_opt "min" 0, int_opt "max" 1 with
+                         | Error e, _ | _, Error e -> Error e
+                         | Ok None, Ok None ->
+                             Error (Error.value_error (Printf.sprintf "Invariant `%s` requires at least one of `min` or `max`." kind))
+                         | Ok (Some lo), _ when lo < 0 ->
+                             Error (Error.value_error (Printf.sprintf "Invariant `%s` requires `min` >= 0." kind))
+                         | _, Ok (Some hi) when hi < 0 ->
+                             Error (Error.value_error (Printf.sprintf "Invariant `%s` requires `max` >= 0." kind))
+                         | Ok (Some lo), Ok (Some hi) when lo > hi ->
+                             Error (Error.value_error (Printf.sprintf "Invariant `%s` has `min` (%d) > `max` (%d)." kind lo hi))
+                         | Ok lo, Ok hi ->
+                             if kind = "nrow_between" then
+                               Ok (InvNrowBetween { min_rows = lo; max_rows = hi })
+                             else
+                               Ok (InvNcolBetween { min_cols = lo; max_cols = hi }))
+                    | "monotonic" ->
+                        let col_expr = match named "col" with Some x -> Some x | None -> List.nth_opt positional 0 in
+                        let dir_expr = match named "direction" with Some x -> Some x | None -> List.nth_opt positional 1 in
+                        let col_res =
+                          match col_expr with
+                          | None -> Error (Error.type_error "Invariant `monotonic` requires a `col` argument.")
+                          | Some ce ->
+                              (match ce.node with
+                               | Value (VString s) | Value (VSymbol s) -> Ok s
+                               | _ ->
+                                   (match eval_expr env_ref ce with
+                                    | VString s | VSymbol s -> Ok s
+                                    | other -> Error (Error.type_error (Printf.sprintf "Invariant `monotonic` expects `col` to be a string, got %s." (Ast.Utils.type_name other)))))
+                        in
+                        let dir_res =
+                          match dir_expr with
+                          | None -> Ok "asc"
+                          | Some de ->
+                              let raw =
+                                match de.node with
+                                | Value (VString s) | Value (VSymbol s) -> Ok s
+                                | _ ->
+                                    (match eval_expr env_ref de with
+                                     | VString s | VSymbol s -> Ok s
+                                     | other -> Error (Error.type_error (Printf.sprintf "Invariant `monotonic` expects `direction` to be \"asc\" or \"desc\", got %s." (Ast.Utils.type_name other))))
+                              in
+                              (match raw with
+                               | Error e -> Error e
+                               | Ok s ->
+                                   let d = String.lowercase_ascii s in
+                                   if d = "asc" || d = "desc" then Ok d
+                                   else Error (Error.value_error (Printf.sprintf "Invariant `monotonic` invalid direction `%s`. Valid values: \"asc\", \"desc\"." s)))
+                        in
+                        (match col_res, dir_res with
+                         | Error e, _ | _, Error e -> Error e
+                         | Ok col, Ok direction -> Ok (InvMonotonic { col; direction }))
+                    | "col_compare" ->
+                        let str_arg key pos_idx =
+                          match (match named key with Some x -> Some x | None -> List.nth_opt positional pos_idx) with
+                          | None -> Error (Error.type_error (Printf.sprintf "Invariant `col_compare` requires a `%s` argument." key))
+                          | Some e ->
+                              (match e.node with
+                               | Value (VString s) | Value (VSymbol s) when String.trim s <> "" -> Ok s
+                               | _ ->
+                                   (match eval_expr env_ref e with
+                                    | VString s | VSymbol s when String.trim s <> "" -> Ok s
+                                    | VString _ | VSymbol _ -> Error (Error.value_error (Printf.sprintf "Invariant `col_compare` expects non-empty `%s`." key))
+                                    | other -> Error (Error.type_error (Printf.sprintf "Invariant `col_compare` expects `%s` to be a string, got %s." key (Ast.Utils.type_name other)))))
+                        in
+                        (match str_arg "left" 0, str_arg "op" 1, str_arg "right" 2 with
+                         | Error e, _, _ | _, Error e, _ | _, _, Error e -> Error e
+                         | Ok left, Ok (("==" | "!=" | "<" | "<=" | ">" | ">=") as op), Ok right ->
+                             Ok (InvColCompare { left; op; right })
+                         | Ok _, Ok bad_op, Ok _ ->
+                             Error (Error.value_error (Printf.sprintf "Invariant `col_compare` invalid op `%s`. Valid ops: \"==\", \"!=\", \"<\", \"<=\", \">\", \">=\"." bad_op)))
+                    | other ->
+                        Error (Error.value_error
+                          (Printf.sprintf "Unknown contract invariant `%s`. Valid invariants: row_count_preserved, keys_subset_of, nrow_between, ncol_between, monotonic, col_compare." other)))
+               | _ -> Error (Error.type_error "Function `contract` expects `invariants` entries to be invariant calls such as row_count_preserved(...).")
+             in
+             match List.assoc_opt (Some "invariants") args with
+             | None -> Ok []
+             | Some { node = ListLit items; _ } ->
+                 let rec go acc = function
+                   | [] -> Ok (List.rev acc)
+                   | (_, e) :: rest ->
+                       (match parse_inv e with
+                        | Ok inv -> go (inv :: acc) rest
+                        | Error _ as err -> err)
+                 in
+                 go [] items
+             | Some e ->
+                 (match eval_expr env_ref e with
+                  | VNA _ -> Ok []
+                  | other ->
+                      Error (Error.type_error
+                        (Printf.sprintf "Function `contract` expects `invariants` to be a List, got %s." (Ast.Utils.type_name other))))
+           in
+           (match eval_policy (), eval_name (), eval_columns (), eval_invariants_final () with
+            | Error e, _, _, _ | _, Error e, _, _ | _, _, Error e, _ | _, _, _, Error e -> e
+            | Ok c_policy, Ok c_name, Ok c_columns, Ok c_invariants ->
+                let seen = Hashtbl.create 8 in
+                let dup = List.find_opt (fun c ->
+                  if Hashtbl.mem seen c.cc_name then true
+                  else (Hashtbl.add seen c.cc_name (); false)) c_columns in
+                (match dup with
+                 | Some c ->
+                     Error.make_error TypeError
+                       (Printf.sprintf "Contract declares column `%s` more than once." c.cc_name)
+                 | None ->
+                     VContract { c_name; c_columns; c_invariants; c_policy })))
+
     | Call { fn = { node = Var name; _ }; args }
       when List.mem name ["node"; "pyn"; "rn"; "jln"; "qn"; "shn"] ->
         let fn_name = name in
@@ -1188,6 +1480,54 @@ and eval_expr (env_ref : environment ref) (expr : Ast.expr) : value =
                   | Some err -> Ast.mk_expr (Ast.Value err)
                   | None -> Ast.mk_expr (Ast.Value v)))
           | None -> default
+        in
+        let lookup_out_contract () =
+          match List.assoc_opt (Some "out_contract") args with
+          | None -> Ok None
+          | Some e ->
+              (match eval_expr env_ref e with
+               | VContract c -> Ok (Some c)
+               | VNA _ -> Ok None
+               | VError _ as err -> Error err
+               | other ->
+                   Error (Error.type_error
+                     (Printf.sprintf "Function `%s` expects `out_contract` to be a Contract value, got %s."
+                        fn_name (Ast.Utils.type_name other))))
+        in
+        let lookup_in_contract () =
+          match List.assoc_opt (Some "in_contract") args with
+          | None -> Ok []
+          | Some e ->
+              (match eval_expr env_ref e with
+               | VContract c -> Ok [(None, c)]
+               | VNA _ -> Ok []
+               | VError _ as err -> Error err
+               | VList items ->
+                   let rec go acc = function
+                     | [] -> Ok (List.rev acc)
+                     | (dep_opt, VContract c) :: rest -> go ((dep_opt, c) :: acc) rest
+                     | (_, (VError _ as err)) :: _ -> Error err
+                     | (_, other) :: _ ->
+                         Error (Error.type_error
+                           (Printf.sprintf "Function `%s` expects every `in_contract` entry to be a Contract value, got %s."
+                              fn_name (Ast.Utils.type_name other)))
+                   in
+                   go [] items
+               | VDict pairs ->
+                   let rec go acc = function
+                     | [] -> Ok (List.rev acc)
+                     | (dep, VContract c) :: rest -> go ((Some dep, c) :: acc) rest
+                     | (_, (VError _ as err)) :: _ -> Error err
+                     | (_, other) :: _ ->
+                         Error (Error.type_error
+                           (Printf.sprintf "Function `%s` expects every `in_contract` entry to be a Contract value, got %s."
+                              fn_name (Ast.Utils.type_name other)))
+                   in
+                   go [] pairs
+               | other ->
+                   Error (Error.type_error
+                     (Printf.sprintf "Function `%s` expects `in_contract` to be a Contract or a named List/Dict of Contracts, got %s."
+                        fn_name (Ast.Utils.type_name other))))
         in
         let lookup_env_vars () =
           let is_env_value = function
@@ -1457,9 +1797,11 @@ and eval_expr (env_ref : environment ref) (expr : Ast.expr) : value =
         | Some e -> (match eval_expr env_ref e with VString s -> Some s | VSymbol s -> Some s | _ -> None)
         | None -> None
       in
-      (match lookup_env_vars (), lookup_runtime_args (), lookup_dependencies (), lookup_pattern (), lookup_iteration () with
-      | Error err, _, _, _, _ | _, Error err, _, _, _ | _, _, Error err, _, _ | _, _, _, Error err, _ | _, _, _, _, Error err -> err
-      | Ok un_env_vars, Ok un_args, Ok un_dependencies, Ok un_pattern, Ok un_iteration ->
+      (match lookup_env_vars (), lookup_runtime_args (), lookup_dependencies (), lookup_pattern (), lookup_iteration (), lookup_in_contract (), lookup_out_contract () with
+      | Error err, _, _, _, _, _, _ | _, Error err, _, _, _, _, _ | _, _, Error err, _, _, _, _
+      | _, _, _, Error err, _, _, _ | _, _, _, _, Error err, _, _
+      | _, _, _, _, _, Error err, _ | _, _, _, _, _, _, Error err -> err
+      | Ok un_env_vars, Ok un_args, Ok un_dependencies, Ok un_pattern, Ok un_iteration, Ok un_in_contracts, Ok un_out_contract ->
           let arg_path_opt =
             let find_path key =
               match List.assoc_opt key un_args with
@@ -1564,6 +1906,8 @@ and eval_expr (env_ref : environment ref) (expr : Ast.expr) : value =
                       un_pattern;
                       un_iteration;
                       un_flake;
+                      un_in_contracts;
+                      un_out_contract;
 
 
                     }
@@ -1582,6 +1926,8 @@ and eval_expr (env_ref : environment ref) (expr : Ast.expr) : value =
                       un_pattern;
                       un_iteration;
                       un_flake;
+                      un_in_contracts;
+                      un_out_contract;
 
 
                     }
@@ -1600,6 +1946,8 @@ and eval_expr (env_ref : environment ref) (expr : Ast.expr) : value =
                       un_pattern;
                       un_iteration;
                       un_flake;
+                      un_in_contracts;
+                      un_out_contract;
 
 
                     }
@@ -1621,6 +1969,8 @@ and eval_expr (env_ref : environment ref) (expr : Ast.expr) : value =
                   un_pattern;
                   un_iteration;
                   un_flake;
+                  un_in_contracts;
+                  un_out_contract;
                 })
 )
     | Call { fn; args } ->
@@ -2022,6 +2372,8 @@ and eval_pipeline ?(verbose=true) env_ref (nodes : (string * Ast.expr) list) : v
     un_pattern = None;
     un_iteration = "vector";
     un_flake = None;
+    un_in_contracts = [];
+    un_out_contract = None;
   } in  let wrap_computed_node cn = {
     un_command = vexpr (VComputedNode cn);
     un_script = None;
@@ -2039,6 +2391,8 @@ and eval_pipeline ?(verbose=true) env_ref (nodes : (string * Ast.expr) list) : v
     un_pattern = None;
     un_iteration = "vector";
     un_flake = cn.cn_flake;
+    un_in_contracts = [];
+    un_out_contract = None;
   } in
 
   (* Desugar nodes into enriched structures with defaults.
@@ -2260,7 +2614,7 @@ and eval_pipeline ?(verbose=true) env_ref (nodes : (string * Ast.expr) list) : v
           un_serializer = Ast.mk_expr (Ast.Var "default"); un_deserializer = Ast.mk_expr (Ast.Var "default");
           un_env_vars = []; un_args = []; un_shell = None; un_shell_args = [];
           un_functions = []; un_includes = []; un_noop = false; un_dependencies = None;
-          un_pattern = None; un_iteration = "vector"; un_flake = None } in
+          un_pattern = None; un_iteration = "vector"; un_flake = None; un_in_contracts = []; un_out_contract = None } in
       let node_deps = match List.assoc_opt name deps with Some d -> d | None -> [] in
       let (v, own_warnings) = capture_node_warnings (fun () -> eval_or_defer name un current_env_ref) in
       let node_diagnostics =
@@ -2307,6 +2661,8 @@ and eval_pipeline ?(verbose=true) env_ref (nodes : (string * Ast.expr) list) : v
       p_patterns = List.filter_map (fun (name, un) -> match un.un_pattern with Some p -> Some (name, p) | None -> None) desugared_nodes;
       p_iterations = List.map (fun (name, un) -> (name, un.un_iteration)) desugared_nodes;
       p_flakes = List.map (fun (name, un) -> (name, un.un_flake)) desugared_nodes;
+      p_in_contracts = List.map (fun (name, un) -> (name, un.un_in_contracts)) desugared_nodes;
+      p_out_contracts = List.map (fun (name, un) -> (name, un.un_out_contract)) desugared_nodes;
       p_provenance = List.map (fun (name, un) -> (name, Ast.Utils.build_node_provenance un)) desugared_nodes;
     } in
     let pipeline = Ast.Utils.attach_node_configs pipeline in
@@ -2388,6 +2744,8 @@ and rerun_pipeline ?(strict=false) ?(verbose=true) env_ref (prev : Ast.pipeline_
       un_pattern = (match List.assoc_opt name prev.p_patterns with Some p -> Some p | None -> None);
       un_iteration = (match List.assoc_opt name prev.p_iterations with Some it -> it | None -> "vector");
       un_flake = (match List.assoc_opt name prev.p_flakes with Some f -> f | None -> None);
+      un_in_contracts = (match List.assoc_opt name prev.p_in_contracts with Some c -> c | None -> []);
+      un_out_contract = (match List.assoc_opt name prev.p_out_contracts with Some c -> c | None -> None);
     })
   ) prev.p_exprs in
 
@@ -2426,7 +2784,7 @@ and rerun_pipeline ?(strict=false) ?(verbose=true) env_ref (prev : Ast.pipeline_
           un_serializer = Ast.mk_expr (Ast.Var "default"); un_deserializer = Ast.mk_expr (Ast.Var "default");
           un_env_vars = []; un_args = []; un_shell = None; un_shell_args = [];
           un_functions = []; un_includes = []; un_noop = false; un_dependencies = None;
-          un_pattern = None; un_iteration = "vector"; un_flake = None } in
+          un_pattern = None; un_iteration = "vector"; un_flake = None; un_in_contracts = []; un_out_contract = None } in
       let node_deps = match List.assoc_opt name prev.p_deps with Some d -> d | None -> [] in
       let deps_changed = List.exists (fun d -> List.mem d changed) node_deps in
       let fv = free_vars un.un_command in

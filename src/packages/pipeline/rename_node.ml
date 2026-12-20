@@ -89,6 +89,29 @@ let register env =
               |> List.map (fun (k, diagnostics) ->
                    (k, { diagnostics with nd_warnings = List.map rewire_warning diagnostics.nd_warnings }))
             in
+            let rewire_dep_name d = if d = old_name then new_name else d in
+            let rewire_contract c =
+              { c with
+                c_invariants = List.map (function
+                  | InvRowCountPreserved { from_node } ->
+                      InvRowCountPreserved { from_node = Option.map rewire_dep_name from_node }
+                  | InvKeysSubsetOf { from_node; col } ->
+                      InvKeysSubsetOf { from_node = Option.map rewire_dep_name from_node; col }
+                  | (InvNrowBetween _ | InvNcolBetween _ | InvMonotonic _ | InvColCompare _) as inv -> inv) c.c_invariants }
+            in
+            let rewire_in_contracts lst =
+              lst
+              |> rename_key
+              |> List.map (fun (k, cs) ->
+                   (k, List.map (fun (dep_opt, c) ->
+                     (Option.map rewire_dep_name dep_opt, rewire_contract c)) cs))
+            in
+            let rewire_out_contracts lst =
+              lst
+              |> rename_key
+              |> List.map (fun (k, c_opt) ->
+                   (k, Option.map rewire_contract c_opt))
+            in
             let new_pipeline = VPipeline {
               p_nodes        = rename_node_key p.p_nodes;
               p_exprs        = new_p_exprs;
@@ -111,6 +134,8 @@ let register env =
               p_patterns     = rewire_patterns p.p_patterns;
               p_iterations   = rename_key p.p_iterations;
               p_flakes       = rename_key p.p_flakes;
+              p_in_contracts = rewire_in_contracts p.p_in_contracts;
+              p_out_contracts = rewire_out_contracts p.p_out_contracts;
               p_provenance   = rename_key p.p_provenance;
             } in
             begin match Ast.get_in_memory_node_value ~p_exprs:p.p_exprs ~node_name:old_name with

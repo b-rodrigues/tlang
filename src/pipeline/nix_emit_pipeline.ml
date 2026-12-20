@@ -70,6 +70,7 @@ let emit_pipeline ?(rel_root="..") ?(r_git_pkgs : Package_types.r_git_dependency
     |> String.concat "\n"
   in
 
+  let all_proofs = Schema_check.prove_pipeline_contracts p in
   let nodes =
     p.p_exprs
     |> List.map (fun (name, expr) ->
@@ -86,7 +87,16 @@ let emit_pipeline ?(rel_root="..") ?(r_git_pkgs : Package_types.r_git_dependency
       let shell = match List.assoc_opt name p.p_shells with Some s -> s | None -> None in
       let shell_args = match List.assoc_opt name p.p_shell_args with Some args -> args | None -> [] in
       let flake_env = match Hashtbl.find_opt per_node_flake_env name with Some f -> f | None -> None in
-      emit_node (name, expr) deps node_names import_lines runtime serializer deserializer env_vars runtime_args functions includes noop script shell shell_args ~flake_env_name:flake_env)
+      let in_contracts = match List.assoc_opt name p.p_in_contracts with Some cs -> cs | None -> [] in
+      let out_contract = match List.assoc_opt name p.p_out_contracts with Some c -> c | None -> None in
+      let proven_claims =
+        match List.assoc_opt name all_proofs with
+        | Some items ->
+            List.filter_map (fun (it : Schema_check.proof_item) ->
+              if it.pi_status = "proven" then Some it.pi_claim else None) items
+        | None -> []
+      in
+      emit_node (name, expr) deps node_names import_lines runtime serializer deserializer env_vars runtime_args functions includes noop script shell shell_args in_contracts out_contract ~proven_claims ~flake_env_name:flake_env)
     |> String.concat "\n"
   in
   let final_copy =

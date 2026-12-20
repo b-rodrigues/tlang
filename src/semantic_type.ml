@@ -138,6 +138,8 @@ let rec from_string str =
   | "noderesult" -> TCustom "NodeResult"
   | "record" -> TCustom "Record"
   | "intent" -> TCustom "Intent"
+  | "contract" -> TCustom "Contract"
+  | "colspec" -> TCustom "ColSpec"
   | "quosure" -> TCustom "Quosure"
   | "expr" -> TCustom "Expr"
   | "buildlog" -> TCustom "BuildLog"

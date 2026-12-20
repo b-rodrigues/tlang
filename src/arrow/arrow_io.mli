@@ -24,6 +24,12 @@ val read_parquet : string -> (Arrow_table.t, string) result
 (** Read an Arrow IPC file *)
 val read_ipc : string -> (Arrow_table.t, string) result
 
+(** Read an Arrow IPC stream file *)
+val read_ipc_stream : string -> (Arrow_table.t, string) result
+
+(** Write an Arrow table to an IPC stream file *)
+val write_ipc_stream : Arrow_table.t -> string -> (unit, string) result
+
 (** Write an Arrow table to an IPC file *)
 val write_ipc : Arrow_table.t -> string -> (unit, string) result
 

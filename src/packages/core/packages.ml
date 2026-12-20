@@ -1032,6 +1032,7 @@ let init_env () =
   let env = Pretty_print.register env in
   let env = Show_plot.register env in
   let env = T_pattern.register env in
+  let env = T_contract.register env in
   let env = register env in
   let env = List.fold_left (fun acc name ->
     if Env.mem name acc then acc

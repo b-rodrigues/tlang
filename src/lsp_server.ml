@@ -328,6 +328,14 @@ module Server = struct
                       let content = "**?|>**: `x ?|> f(...) -> f(x, ...)`\n\nError-forwarding pipe operator. Passes `x` (including `Error` values) into `f` so recovery code can inspect errors.\n\n*(LSP v0.5.3)*" in
                       let markup = MarkupContent.create ~kind:MarkupKind.Markdown ~value:content in
                       Some (Hover.create ~contents:(`MarkupContent markup) ())
+                  | "in_contract" ->
+                      let content = "**in_contract**: `[dep: contract(...)]`\n\nNamed node argument declaring expected contracts on upstream dependency artifacts. Checked statically by `t check --schema` and at build time in `<node>__contract_pre`.\n\n*(LSP v0.5.3)*" in
+                      let markup = MarkupContent.create ~kind:MarkupKind.Markdown ~value:content in
+                      Some (Hover.create ~contents:(`MarkupContent markup) ())
+                  | "out_contract" ->
+                      let content = "**out_contract**: `contract(...)`\n\nNamed node argument declaring the output contract for a node artifact. Checked statically against downstream `in_contract` specs and at build time in the public `<node>` verification derivation.\n\n*(LSP v0.5.3)*" in
+                      let markup = MarkupContent.create ~kind:MarkupKind.Markdown ~value:content in
+                      Some (Hover.create ~contents:(`MarkupContent markup) ())
                   | _ -> None
                ))
           | None -> None

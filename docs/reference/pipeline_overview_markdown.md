@@ -13,7 +13,7 @@ Same rows as pipeline_overview, rendered as a Markdown table for reports and wor
 
 ## Returns
 
-Markdown table with name, runtime, status, depth, error.
+Markdown table with name, runtime, status, contract, depth, error.
 
 ## Examples
 

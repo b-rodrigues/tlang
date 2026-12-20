@@ -24,6 +24,7 @@ type error_class =
   | Missing_artifact
   | Generic_error
   | Schema_mismatch
+  | Contract_mismatch
   | Missing_tproject
   | Missing_package
   | Missing_from_lockfile

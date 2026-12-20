@@ -144,7 +144,7 @@ let io_fns_for_runtime runtime =
 let mapped_formats_for_runtime runtime =
   List.map fst (io_fns_for_runtime runtime)
 
-let emit_node (name, expr) deps all_pipeline_node_names import_lines runtime serializer deserializer env_vars runtime_args functions includes noop script shell shell_args ~flake_env_name =
+let emit_node ?(proven_claims = []) (name, expr) deps all_pipeline_node_names import_lines runtime serializer deserializer env_vars runtime_args functions includes noop script shell shell_args in_contracts out_contract ~flake_env_name =
   (* Safety net: only include actual nodes in this pipeline as Nix buildInputs.
      The evaluator already filters p_deps, but this guards against any edge cases. *)
   let deps = List.filter (fun d -> List.mem d all_pipeline_node_names) deps in
@@ -487,6 +487,184 @@ let emit_node (name, expr) deps all_pipeline_node_names import_lines runtime ser
   in
 
   let src_block = "    src = sources;" in
+
+  (* -------- Node contracts: canonical contract sidecar + tBin verification -------- *)
+  let resolved_in_contracts =
+    List.filter_map (fun (dep_opt, c) ->
+      match dep_opt with
+      | Some d -> Some (d, c)
+      | None -> (match deps with d :: _ -> Some (d, c) | [] -> None)) in_contracts
+  in
+  let has_contracts = resolved_in_contracts <> [] || Option.is_some out_contract in
+  let contract_bundle_json =
+    Yojson.Safe.to_string (`Assoc [
+      ("schema_version", `String "1.0");
+      ("inputs", `List (List.map (fun (dep, c) ->
+        `Assoc [("node", `String dep); ("contract", Contract.to_json c)]) resolved_in_contracts));
+      ("output", match out_contract with Some c -> Contract.to_json c | None -> `Null);
+    ])
+  in
+  let pre_drv_name = name ^ "__contract_pre" in
+  let raw_drv_name = name ^ "__unverified" in
+  let has_pre_drv = resolved_in_contracts <> [] in
+  let contract_file_name prefix dep = "_contract_" ^ prefix ^ "_" ^ sanitize_env_var_suffix dep ^ ".json" in
+  let heredoc_write path content =
+    let escaped = Nix_utils.nix_escape_indented_code content in
+    Printf.sprintf "      cat <<'T_CONTRACT_EOF' > %s\n%s\nT_CONTRACT_EOF" path escaped
+  in
+  let dep_arg dep =
+    [ "--dep"; shell_single_quote (dep ^ "=") ^ "\"$T_INPUT_" ^ sanitize_env_var_suffix dep ^ "\"" ]
+  in
+  let dep_export_lines ds =
+    ds
+    |> List.map (fun d ->
+         Printf.sprintf "      export %s=${%s}/artifact\n" (dep_input_env_var_name d) d)
+    |> String.concat ""
+  in
+  let invariant_deps =
+    match out_contract with
+    | None -> []
+    | Some c ->
+        List.fold_left (fun acc inv ->
+          match inv with
+          | InvRowCountPreserved { from_node = Some d }
+          | InvKeysSubsetOf { from_node = Some d; _ } ->
+              if List.mem d deps && not (List.mem d acc) then acc @ [d] else acc
+          | InvRowCountPreserved { from_node = None }
+          | InvKeysSubsetOf { from_node = None; _ } ->
+              List.fold_left (fun a d -> if List.mem d a then a else a @ [d]) acc deps
+          | InvNrowBetween _ | InvNcolBetween _ | InvMonotonic _ | InvColCompare _ -> acc
+        ) [] c.c_invariants
+  in
+  let verify_max_bytes_attr =
+    let forward key =
+      match List.assoc_opt key env_vars with
+      | Some v ->
+          (match env_value_to_string v with
+           | Some s -> Printf.sprintf "    %s = %s;\n" key (nix_double_quote s)
+           | None -> "")
+      | None -> ""
+    in
+    forward "T_VERIFY_MAX_BYTES" ^ forward "T_VERIFY_REDACT_SAMPLES"
+  in
+  let pre_contract_drv =
+    if not has_pre_drv then ""
+    else
+      let in_deps =
+        List.fold_left (fun acc (d, _) -> if List.mem d acc then acc else acc @ [d]) [] resolved_in_contracts
+        |> List.filter (fun d -> List.mem d deps)
+      in
+      let writes =
+        heredoc_write "_contract.json" contract_bundle_json
+        :: List.map (fun (dep, c) ->
+             heredoc_write (contract_file_name "in" dep) (Contract.to_string c)) resolved_in_contracts
+      in
+      let args =
+        [ "--node"; shell_single_quote name; "--runtime"; shell_single_quote runtime;
+          "--phase"; "pre"; "--artifact"; "\"$out/artifact\"" ]
+        @ List.concat_map (fun (dep, _) ->
+            [ "--in-contract"; shell_single_quote (dep ^ "=" ^ contract_file_name "in" dep) ]
+            @ dep_arg dep) resolved_in_contracts
+        @ [ "--output"; "\"$out/evidence.json\"" ]
+      in
+      Printf.sprintf {|
+  %s = stdenv.mkDerivation {
+    name = "%s";
+    buildInputs = [ tBin %s ];
+%s    buildCommand = ''
+      mkdir -p "$out"
+%s%s
+      t verify %s || { rc=$?; if [ -f "$out/evidence.json" ]; then cat "$out/evidence.json" >&2; fi; exit $rc; }
+      cp _contract.json "$out/contract.json"
+    '';
+  };
+|} pre_drv_name pre_drv_name (String.concat " " in_deps)
+        verify_max_bytes_attr
+        (dep_export_lines in_deps)
+        (String.concat "\n" writes ^ "\n")
+        (String.concat " " args)
+  in
+  let verify_contract_drv =
+    if not has_contracts then ""
+    else
+      let post_deps =
+        List.fold_left (fun acc d -> if List.mem d acc then acc else acc @ [d]) [] invariant_deps
+      in
+      let build_inputs =
+        [ "tBin"; raw_drv_name ]
+        @ (if has_pre_drv then [ pre_drv_name ] else [])
+        @ post_deps
+      in
+      let body =
+        match out_contract with
+        | None ->
+            String.concat "\n" [
+              heredoc_write "_contract.json" contract_bundle_json;
+              Printf.sprintf "      if [ -f \"${%s}/evidence.json\" ]; then cp \"${%s}/evidence.json\" \"$out/evidence.json\"; fi" pre_drv_name pre_drv_name;
+              "      cp _contract.json \"$out/contract.json\"";
+            ]
+        | Some c ->
+            let pre_ev_args =
+              if has_pre_drv then [ "--pre-evidence"; Printf.sprintf "\"${%s}/evidence.json\"" pre_drv_name ]
+              else []
+            in
+            let proof_writes, proof_args =
+              if proven_claims = [] then ([], [])
+              else
+                let proofs_json =
+                  Yojson.Safe.to_string (`List (List.map (fun s -> `String s) proven_claims))
+                in
+                ([heredoc_write "_contract_proofs.json" proofs_json], ["--proofs"; "_contract_proofs.json"])
+            in
+            let args =
+              [ "--node"; shell_single_quote name; "--runtime"; shell_single_quote runtime;
+                "--phase"; "post"; "--out-contract"; "_contract_out.json"; "--artifact"; "\"$out/artifact\"" ]
+              @ pre_ev_args
+              @ proof_args
+              @ List.concat_map dep_arg post_deps
+              @ [ "--output"; "\"$out/evidence.json\"" ]
+            in
+            String.concat "\n" (
+              [
+                heredoc_write "_contract.json" contract_bundle_json;
+                heredoc_write "_contract_out.json" (Contract.to_string c);
+              ]
+              @ proof_writes
+              @ [
+                Printf.sprintf "      t verify %s || { rc=$?; if [ -f \"$out/evidence.json\" ]; then cat \"$out/evidence.json\" >&2; fi; exit $rc; }" (String.concat " " args);
+                "      cp _contract.json \"$out/contract.json\"";
+              ]
+            )
+      in
+      Printf.sprintf {|
+  %s = stdenv.mkDerivation {
+    name = "%s";
+    buildInputs = [ %s ];
+%s    buildCommand = ''
+      mkdir -p "$out"
+      cp -r ${%s}/* "$out/"
+      chmod -R u+w "$out"
+%s%s
+    '';
+  };
+|} name name (String.concat " " build_inputs) verify_max_bytes_attr raw_drv_name (dep_export_lines post_deps) body
+  in
+  let raw_pre_guard =
+    if not has_pre_drv then ""
+    else
+      Printf.sprintf {|      if [ -f "${%s}/class" ] && [ "$(cat "${%s}/class")" = "VError" ]; then
+        mkdir -p "$out"
+        cp -r ${%s}/* "$out/"
+        exit 0
+      fi
+      if [ -f "${%s}/warnings" ]; then
+        mkdir -p "$out"
+        cp "${%s}/warnings" "$out/warnings"
+      fi|} pre_drv_name pre_drv_name pre_drv_name pre_drv_name pre_drv_name
+  in
+  let raw_extra_inputs = if has_pre_drv then " " ^ pre_drv_name else "" in
+  let raw_na_env = if has_contracts then "    T_COLLECT_NA_COUNTS = \"1\";\n" else "" in
+  let target_drv_name = if has_contracts then raw_drv_name else name in
 
 
 
@@ -1298,8 +1476,17 @@ def py_is_error(obj):
 def py_write_warnings(warnings_list, path):
     cleaned = [str(w.message if hasattr(w, "message") else w) for w in warnings_list]
     if cleaned:
+        existing = []
+        if os.path.exists(path):
+            try:
+                with open(path, "r") as f:
+                    prev = json.load(f)
+                if isinstance(prev, list):
+                    existing = prev
+            except Exception:
+                existing = []
         with open(path, "w") as f:
-            json.dump(cleaned, f)
+            json.dump(existing + cleaned, f)
 |} in
 
   let t_error_r_code = {|
@@ -1329,7 +1516,12 @@ r_is_error <- function(obj) {
 
 r_write_warnings <- function(warns, path) {
   if (length(warns) > 0) {
-    jsonlite::write_json(as.character(warns), path)
+    existing <- list()
+    if (file.exists(path)) {
+      prev <- tryCatch(jsonlite::fromJSON(path, simplifyVector = FALSE), error = function(e) NULL)
+      if (is.list(prev)) existing <- prev
+    }
+    jsonlite::write_json(c(existing, as.list(as.character(warns))), path, auto_unbox = TRUE)
   }
 }
 |} in
@@ -1405,8 +1597,18 @@ end
 function jl_write_warnings(warnings_list, path)
     cleaned = [string(w) for w in warnings_list if !isempty(strip(string(w)))]
     if !isempty(cleaned)
+        existing = Any[]
+        if isfile(path)
+            try
+                prev = JSON.parsefile(path)
+                if prev isa AbstractVector
+                    existing = collect(Any, prev)
+                end
+            catch
+            end
+        end
         open(path, "w") do f
-            JSON.print(f, cleaned)
+            JSON.print(f, vcat(existing, cleaned))
         end
     end
 end
@@ -1689,7 +1891,23 @@ r_save_meta <- function(object, path) {
       meta$kind <- "dataframe"
       meta$dimensions <- list(nrow(object), ncol(object))
       nms <- tryCatch(names(object), error = function(e) NULL)
-      if (!is.null(nms)) meta$features <- as.list(as.character(nms))
+      if (!is.null(nms)) {
+        meta$features <- as.list(as.character(nms))
+        meta$columns <- as.list(as.character(nms))
+        dts <- vapply(object, function(cl) {
+          if (inherits(cl, "Date")) "date"
+          else if (inherits(cl, "POSIXct") || inherits(cl, "POSIXlt")) "datetime"
+          else if (is.integer(cl)) "int"
+          else if (is.numeric(cl)) "double"
+          else if (is.logical(cl)) "bool"
+          else if (is.factor(cl) || is.character(cl)) "string"
+          else "string"
+        }, character(1))
+        meta$dtypes <- as.list(dts)
+        if (identical(Sys.getenv("T_COLLECT_NA_COUNTS"), "1")) {
+          meta$na_counts <- as.list(vapply(object, function(cl) as.integer(sum(is.na(cl))), integer(1)))
+        }
+      }
     } else if (inherits(object, "table")) {
       meta$kind <- "table"
       dm <- tryCatch(dim(object), error = function(e) NULL)
@@ -3394,6 +3612,67 @@ def _tlang_dl_meta(obj):
         pass
     return None
 
+def _tlang_norm_dtype(raw):
+    t = str(raw).lower()
+    if "datetime" in t or "timestamp" in t:
+        return "datetime"
+    if "date" in t:
+        return "date"
+    if "bool" in t:
+        return "bool"
+    if "int" in t or "uint" in t or "long" in t:
+        return "int"
+    if "float" in t or "double" in t or "decimal" in t:
+        return "double"
+    return "string"
+
+def _tlang_df_meta(obj, meta):
+    try:
+        if not hasattr(obj, "columns"):
+            return
+        cols = [str(c) for c in list(obj.columns)]
+        meta["columns"] = cols
+        dtypes = None
+        try:
+            dt = obj.dtypes
+            if isinstance(dt, dict):
+                dtypes = [_tlang_norm_dtype(dt[c]) for c in list(obj.columns)]
+            elif hasattr(dt, "tolist"):
+                dtypes = [_tlang_norm_dtype(x) for x in dt.tolist()]
+            else:
+                dtypes = [_tlang_norm_dtype(x) for x in list(dt)]
+        except Exception:
+            try:
+                sch = obj.schema
+                if isinstance(sch, dict):
+                    dtypes = [_tlang_norm_dtype(sch[c]) for c in list(obj.columns)]
+            except Exception:
+                dtypes = None
+        if dtypes is None or len(dtypes) != len(cols):
+            dtypes = ["string"] * len(cols)
+        meta["dtypes"] = dtypes
+        import os as _tlang_os
+        if _tlang_os.environ.get("T_COLLECT_NA_COUNTS") == "1":
+            nas = None
+            try:
+                sums = obj.isna().sum()
+                if hasattr(sums, "tolist"):
+                    nas = [int(x) for x in sums.tolist()]
+                elif isinstance(sums, dict):
+                    nas = [int(sums[c]) for c in list(obj.columns)]
+            except Exception:
+                try:
+                    nc = obj.null_count()
+                    if hasattr(nc, "row"):
+                        nas = [int(x) for x in nc.row(0)]
+                except Exception:
+                    nas = None
+            if nas is None or len(nas) != len(cols):
+                nas = [0] * len(cols)
+            meta["na_counts"] = nas
+    except Exception:
+        pass
+
 def py_save_meta(obj, path):
     try:
         import json as _tlang_json
@@ -3414,6 +3693,7 @@ def py_save_meta(obj, path):
                 meta["features"] = [str(c) for c in list(obj.columns)]
             except Exception:
                 pass
+            _tlang_df_meta(obj, meta)
         elif (mod.startswith("pyarrow") and cls.__name__ == "Table"):
             meta["kind"] = "dataframe"
             try:
@@ -3422,6 +3702,14 @@ def py_save_meta(obj, path):
                 pass
             try:
                 meta["features"] = [str(c) for c in list(obj.column_names)]
+            except Exception:
+                pass
+            try:
+                meta["columns"] = [str(c) for c in list(obj.column_names)]
+                meta["dtypes"] = [_tlang_norm_dtype(obj.schema.field(c).type) for c in list(obj.column_names)]
+                import os as _tlang_os2
+                if _tlang_os2.environ.get("T_COLLECT_NA_COUNTS") == "1":
+                    meta["na_counts"] = [int(obj.column(i).null_count) for i in range(len(obj.column_names))]
             except Exception:
                 pass
         elif mod.startswith("polars") and cls.__name__ == "LazyFrame":
@@ -4812,6 +5100,31 @@ function jl_save_meta(obj, path)
             end
             try
                 meta["features"] = string.(names(obj))
+            catch
+            end
+            try
+                nms = names(obj)
+                meta["columns"] = string.(nms)
+                function norm_dt(T)
+                    s = lowercase(string(T))
+                    if occursin("datetime", s) || occursin("timestamp", s)
+                        return "datetime"
+                    elseif occursin("date", s)
+                        return "date"
+                    elseif occursin("bool", s)
+                        return "bool"
+                    elseif occursin("int", s) || occursin("uint", s)
+                        return "int"
+                    elseif occursin("float", s) || occursin("real", s)
+                        return "double"
+                    else
+                        return "string"
+                    end
+                end
+                meta["dtypes"] = [norm_dt(eltype(obj[!, c])) for c in nms]
+                if get(ENV, "T_COLLECT_NA_COUNTS", "") == "1"
+                    meta["na_counts"] = [Int(count(ismissing, obj[!, c])) for c in nms]
+                end
             catch
             end
         elseif iscat
@@ -6283,8 +6596,8 @@ EOF
   let output = Printf.sprintf {|
   %s = stdenv.mkDerivation {
     name = "%s";
-    buildInputs = [ tBin %s ] ++ globalBuildInputs;
-    T_JPMML_STATSMODELS_JAR = "${tBin}/share/java/jpmml-statsmodels.jar";
+    buildInputs = [ tBin %s%s ] ++ globalBuildInputs;
+%s    T_JPMML_STATSMODELS_JAR = "${tBin}/share/java/jpmml-statsmodels.jar";
     T_JPMML_EVALUATOR_JAR = "${tBin}/share/java/jpmml-evaluator.jar";
     JULIA_COPY_STACKS = "1";
     MPLCONFIGDIR = ".";
@@ -6299,6 +6612,7 @@ EOF
       cp -r $src/* . || true
       chmod -R u+w .
 %s
+__TLANG_CONTRACT_PRE__
       cat << EOF > node_script.%s
 %s
 EOF
@@ -6321,44 +6635,71 @@ EOF
       %s
     '';
   };
- |} name name deps_inputs ld_extra src_block env_var_block deps_nix_attrs deps_exports ext runtime_base_packages error_injection visualization_injection json_injection csv_injection ipc_injection parquet_injection pmml_injection onnx_injection pickle_injection imports_echo source_files hoisted_imports deps_script_lines quarto_read_node_substitutions assign_script_lines run_cmd
+ |} target_drv_name target_drv_name deps_inputs raw_extra_inputs raw_na_env ld_extra src_block env_var_block deps_nix_attrs deps_exports ext runtime_base_packages error_injection visualization_injection json_injection csv_injection ipc_injection parquet_injection pmml_injection onnx_injection pickle_injection imports_echo source_files hoisted_imports deps_script_lines quarto_read_node_substitutions assign_script_lines run_cmd
   in
-  match flake_env_name with
-  | None -> output
-  | Some env ->
-      let prefix = env ^ "." in
-      (* Word-boundary-aware replacement to prevent e.g. "pkgs" matching
-         inside "rPackages". Uses a character-level scan because OCaml's
-         Str module lacks \b word-boundary support. The mutable ref is
-         local to this string scan and avoids the complexity of a
-         recursive index-tracking approach. *)
-      let replace_var v input =
-        let len_v = String.length v in
-        let len = String.length input in
-        let is_id_char c =
-          (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
-          || (c >= '0' && c <= '9') || c = '_' || c = '-'
-        in
-        let buf = Buffer.create len in
-        let i = ref 0 in
-        while !i < len do
-          if !i + len_v <= len && String.sub input !i len_v = v then
-            let preceded = !i > 0 && is_id_char input.[!i - 1] in
-            let followed = !i + len_v < len && is_id_char input.[!i + len_v] in
-            if preceded || followed then begin
+  let replace_edge_literal ~from_end s needle repl =
+    let n = String.length needle in
+    let slen = String.length s in
+    let rec find_first i =
+      if i + n > slen then None
+      else if String.sub s i n = needle then Some i
+      else find_first (i + 1)
+    in
+    let rec find_last i =
+      if i < 0 then None
+      else if String.sub s i n = needle then Some i
+      else find_last (i - 1)
+    in
+    let idx = if from_end then find_last (slen - n) else find_first 0 in
+    match idx with
+    | None -> s
+    | Some i ->
+        String.sub s 0 i ^ repl ^ String.sub s (i + n) (slen - i - n)
+  in
+  let replace_pre_guard s =
+    let repl = if raw_pre_guard = "" then "" else "\n" ^ raw_pre_guard in
+    replace_edge_literal ~from_end:false s "\n__TLANG_CONTRACT_PRE__" repl
+  in
+  let raw_output =
+    match flake_env_name with
+    | None -> replace_pre_guard output
+    | Some env ->
+        let prefix = env ^ "." in
+        (* Word-boundary-aware replacement to prevent e.g. "pkgs" matching
+           inside "rPackages". Uses a character-level scan because OCaml's
+           Str module lacks \b word-boundary support. The mutable ref is
+           local to this string scan and avoids the complexity of a
+           recursive index-tracking approach. *)
+        let replace_var v input =
+          let len_v = String.length v in
+          let len = String.length input in
+          let is_id_char c =
+            (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9') || c = '_' || c = '-'
+          in
+          let buf = Buffer.create len in
+          let i = ref 0 in
+          while !i < len do
+            if !i + len_v <= len && String.sub input !i len_v = v then
+              let preceded = !i > 0 && is_id_char input.[!i - 1] in
+              let followed = !i + len_v < len && is_id_char input.[!i + len_v] in
+              if preceded || followed then begin
+                Buffer.add_char buf input.[!i];
+                i := !i + 1
+              end else begin
+                Buffer.add_string buf (prefix ^ v);
+                i := !i + len_v
+              end
+            else begin
               Buffer.add_char buf input.[!i];
               i := !i + 1
-            end else begin
-              Buffer.add_string buf (prefix ^ v);
-              i := !i + len_v
             end
-          else begin
-            Buffer.add_char buf input.[!i];
-            i := !i + 1
-          end
-        done;
-        Buffer.contents buf
-      in
-      output |> replace_var "tBin" |> replace_var "r-env" |> replace_var "py-env"
-             |> replace_var "juliaPkg" |> replace_var "pkgs" |> replace_var "tlangJl"
-             |> replace_var "stdenv"
+          done;
+          Buffer.contents buf
+        in
+        output |> replace_var "tBin" |> replace_var "r-env" |> replace_var "py-env"
+               |> replace_var "juliaPkg" |> replace_var "pkgs" |> replace_var "tlangJl"
+               |> replace_var "stdenv"
+               |> replace_pre_guard
+  in
+  pre_contract_drv ^ raw_output ^ verify_contract_drv

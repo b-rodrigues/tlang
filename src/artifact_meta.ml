@@ -104,18 +104,21 @@ let find_node_entry_in_dir ~pipeline_dir ~node_name =
       let nodes = load_build_log_nodes_cached log_path in
       List.assoc_opt node_name nodes
 
-let meta_path_of_artifact artifact_path =
+let sibling_path_of_artifact artifact_path filename =
   if artifact_path = "" || artifact_path = Ast.unbuilt_path then None
   else
     try
       let p =
         if Sys.file_exists artifact_path && Sys.is_directory artifact_path then
-          Filename.concat artifact_path "meta"
+          Filename.concat artifact_path filename
         else
-          Filename.concat (Filename.dirname artifact_path) "meta"
+          Filename.concat (Filename.dirname artifact_path) filename
       in
       if Sys.file_exists p then Some p else None
     with Sys_error _ -> None
+
+let meta_path_of_artifact artifact_path =
+  sibling_path_of_artifact artifact_path "meta"
 
 let read_meta_json_of_artifact artifact_path : Yojson.Safe.t option =
   match meta_path_of_artifact artifact_path with
@@ -131,3 +134,19 @@ let read_meta_assoc_of_artifact artifact_path =
   match read_meta_json_of_artifact artifact_path with
   | Some (`Assoc pairs) -> Some pairs
   | _ -> None
+
+let read_sidecar_json_of_artifact artifact_path filename : Yojson.Safe.t option =
+  match sibling_path_of_artifact artifact_path filename with
+  | None -> None
+  | Some path ->
+      (match read_small_file ~max_bytes:1048576 path with
+       | None -> None
+       | Some raw ->
+           (try Some (Yojson.Safe.from_string raw)
+            with Yojson.Json_error _ -> None))
+
+let read_evidence_json_of_artifact artifact_path =
+  read_sidecar_json_of_artifact artifact_path "evidence.json"
+
+let read_contract_json_of_artifact artifact_path =
+  read_sidecar_json_of_artifact artifact_path "contract.json"

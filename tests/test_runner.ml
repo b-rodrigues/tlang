@@ -284,6 +284,7 @@ let () =
 
   (* Nix emission utilities *)
   run "Test_nix_emit" Test_nix_emit.run_tests;
+  run_with_env "Test_contract" Test_contract.run_tests;
 
   (* ImportFileFrom tests *)
   run_with_env "Test_import_file_from" Test_import_file_from.run_tests;
