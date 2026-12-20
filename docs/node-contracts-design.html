@@ -41,18 +41,12 @@
 <h1 id="node-level-contracts-verification-design">Node-Level Contracts
 &amp; Verification (Design)</h1>
 <blockquote>
-<p><strong>Status:</strong> Implemented (Stages 1–4): contract model
-&amp; canonical JSON, static <code>t check --schema</code> entailment
-with <code>contract_mismatch</code>, T-owned <code>t verify</code>
-inside Nix derivations with
-<code>contract.json</code>/<code>evidence.json</code>, metadata sidecar
-unification
-(<code>columns</code>/<code>dtypes</code>/<code>na_counts</code>), and
-provenance/explain evidence integration. Stages 5–6 remain future work.
-See the <a href="node-contracts.html">user guide</a>. This document
-captures an architectural brainstorm for adding node-level contracts,
-verification evidence, and trust-aware provenance to T pipelines,
-cross-checked against existing infrastructure in the T codebase.</p>
+<p><strong>Status:</strong> Stages 1–4 implemented (with follow-ups
+listed in the roadmap below). Stages 5–6 remain future work. See the <a
+href="node-contracts.html">user guide</a>. This document records the
+design, implementation status, and remaining roadmap for node-level
+contracts, verification evidence, and trust-aware provenance in T
+pipelines.</p>
 </blockquote>
 <hr />
 <h2 id="core-thesis">Core Thesis</h2>
@@ -112,8 +106,10 @@ Cross-Check: Status After Stages 1–4</h2>
 (<code>--env</code>, <code>src/env_check.ml</code>).</td>
 <td><strong>Implemented</strong> — <code>t check --schema</code> checks
 producer/consumer contract entailment (<code>contract_mismatch</code>),
-validates <code>in_contract</code> references, and feeds
-<code>out_contract</code> schemas into downstream T nodes.</td>
+validates <code>in_contract</code> references and direct-dependency
+<code>from</code> invariants, rejects invariants inside
+<code>in_contract</code>, and compares native T
+<code>out_contract</code> against inferred schemas.</td>
 </tr>
 <tr>
 <td><strong>Per-node artifact sidecars</strong></td>
@@ -124,10 +120,13 @@ validates <code>in_contract</code> references, and feeds
 <code>src/artifact_meta.ml</code> with mtime caching.</td>
 <td><strong>Implemented</strong> — <code>r_save_meta</code>,
 <code>py_save_meta</code>, and <code>jl_save_meta</code> emit
-<code>columns</code>, <code>dtypes</code>, and <code>na_counts</code>
-(keeping <code>features</code> for compatibility).
-<code>schema_of_meta_json</code> reads both object maps (R) and arrays
-(Python/Julia).</td>
+<code>columns</code>, <code>dtypes</code>, and gated
+<code>na_counts</code> (<code>T_COLLECT_NA_COUNTS=1</code> on contracted
+nodes only, avoiding O(n) scans for uncontracted nodes and avoiding
+<code>to_pandas()</code> copies for polars). Soft-fail contract errors
+replace stale <code>$out/meta</code>. <code>py_write_warnings</code>,
+<code>r_write_warnings</code>, and <code>jl_write_warnings</code> append
+instead of overwriting pre-step warnings.</td>
 </tr>
 <tr>
 <td><strong>Companion packages (R, Python, Julia)</strong></td>
@@ -141,13 +140,28 @@ opaque non-tabular objects are not yet implemented.</td>
 </tr>
 <tr>
 <td><strong>Native Arrow checker inside every sandbox</strong></td>
-<td><code>src/arrow/arrow_io.mli</code> provides native OCaml Arrow IPC,
-Parquet, and CSV readers, <code>src/contract.ml</code> adds JSON table
-verification, and <strong><code>tBin</code> is in
-<code>buildInputs</code> of every node derivation</strong>.</td>
-<td><strong>Implemented</strong> — <code>nix_emit_node.ml</code> invokes
-<code>t verify</code> in pre/post steps (with
-<code>--pre-evidence</code> merge to avoid double-checking inputs).</td>
+<td><code>src/arrow/arrow_io.mli</code> provides native OCaml Arrow IPC
+(file format <code>ARROW1</code> and IPC stream format), Parquet, and
+CSV readers; <code>src/contract.ml</code> (behind
+<code>src/contract.mli</code>) adds JSON table verification and an
+explicit default size cap
+(<code>default_max_artifact_bytes = 64 MiB</code>, overridable via
+<code>T_VERIFY_MAX_BYTES</code> on nodes or
+<code>t verify --max-bytes</code>, reporting <code>unverified</code>
+with <code>artifact_too_large</code> when exceeded);
+<strong><code>tBin</code> is in <code>buildInputs</code> of every node
+derivation</strong>.</td>
+<td><strong>Implemented</strong> — <code>nix_emit_node.ml</code> splits
+contracted nodes into <code>&lt;node&gt;__contract_pre</code> (when
+<code>in_contract</code> is present),
+<code>&lt;node&gt;__unverified</code> (constant
+<code>T_COLLECT_NA_COUNTS = "1"</code>, no contract JSON), and public
+<code>&lt;node&gt;</code> (<code>t verify</code> post-step with
+<code>--pre-evidence</code> merge). Uncontracted nodes stay a single
+derivation with no contract lines. Strict failures dump
+<code>$out/evidence.json</code> (with total offending counts and up to 5
+samples) to stderr while keeping <code>&lt;node&gt;__unverified</code>
+cached.</td>
 </tr>
 <tr>
 <td><strong>Provenance &amp; audit bundles</strong></td>
@@ -161,6 +175,22 @@ CycloneDX 1.5 SBOM, and T-native JSON from <code>tproject.toml</code>,
 (RO-Crate), and <code>tlang:contract_evidence</code> (SBOM).</td>
 </tr>
 <tr>
+<td><strong>Tests &amp; CLI verification</strong></td>
+<td><code>tests/test_contract.ml</code> covers <code>verify_table</code>
+/ <code>verify_table_full</code> (including nullable columns, int64
+precision, <code>NaN</code>, bounds, skipped relational invariants),
+<code>contract_check</code>, static entailment (including
+<code>monotonic</code> column checks), R -&gt; Python -&gt; Julia chain
+static checks and Nix emission, a real Arrow IPC stream round-trip, and
+16+ <code>t verify</code> CLI tests (<code>strict</code>,
+<code>soft</code>, <code>warn</code>, <code>assume</code>,
+<code>--pre-evidence</code> merge, <code>--max-bytes</code>, oversized
+dep error surfacing).</td>
+<td><strong>Implemented</strong> — full Nix sandbox end-to-end execution
+of contracted T -&gt; R -&gt; Python -&gt; Julia pipelines is exercised
+by <code>../t_demos/node_contracts_t</code>.</td>
+</tr>
+<tr>
 <td><strong>Data invariant vocabulary</strong></td>
 <td><code>src/packages/testcraft/</code> defines
 <code>expect_nrow</code>, <code>expect_ncol</code>,
@@ -171,7 +201,9 @@ CycloneDX 1.5 SBOM, and T-native JSON from <code>tproject.toml</code>,
 <td><strong>Partial</strong> — declarative contracts cover column
 existence, type, <code>na_allowed</code>, <code>unique</code>,
 <code>min</code>/<code>max</code>, <code>in_set</code>,
-<code>row_count_preserved</code>, and <code>keys_subset_of</code>.</td>
+<code>row_count_preserved</code>, <code>keys_subset_of</code>,
+<code>nrow_between</code>, <code>ncol_between</code>, and
+<code>monotonic</code>.</td>
 </tr>
 <tr>
 <td><strong>Schema-driven data generation</strong></td>
@@ -199,20 +231,40 @@ you know the Python package actually checked correctly?”</em>).</p>
 puts <code>tBin</code> in <code>buildInputs</code> of every node
 derivation</strong>:</p>
 <ul>
-<li>For portable tabular interchange formats (<strong>Arrow IPC/Feather,
-Parquet, CSV, JSON</strong>), <strong>T itself</strong> runs inside the
-Nix <code>buildCommand</code> via <code>t verify</code>:
+<li>For portable tabular interchange formats (<strong>Arrow IPC/Feather
+file format, Parquet, CSV, JSON</strong>), <strong>T itself</strong>
+runs inside dedicated Nix verification derivations via
+<code>t verify</code>:
 <ol type="1">
-<li><strong>Pre-step:</strong> verify incoming
+<li><strong><code>&lt;node&gt;__contract_pre</code> (when
+<code>in_contract</code> is present):</strong> verify incoming
 <code>$DEP/artifact</code> files against the node’s
-<code>in_contract</code> (if not already verified upstream).</li>
-<li><strong>Execute:</strong> run the R/Python/Julia/T/Shell node.</li>
-<li><strong>Post-step:</strong> verify <code>$out/artifact</code> (and
-any relational invariants against <code>$DEP/artifact</code>) against
-<code>out_contract</code> and write
-<code>$out/evidence.json</code>.</li>
+<code>in_contract</code> and write <code>$out/evidence.json</code> and
+<code>$out/contract.json</code>.</li>
+<li><strong><code>&lt;node&gt;__unverified</code>:</strong> forward any
+soft-fail <code>VError</code> or pre-step <code>warnings</code>, or
+execute the R/Python/Julia/T/Shell node with
+<code>T_COLLECT_NA_COUNTS = "1"</code> and no contract JSON in its
+derivation hash.</li>
+<li><strong><code>&lt;node&gt;</code> (public verification
+derivation):</strong> copy <code>&lt;node&gt;__unverified</code>, run
+<code>t verify</code> against <code>out_contract</code> (merging
+<code>--pre-evidence</code> and checking relational invariants against
+<code>$DEP/artifact</code>), and write <code>$out/contract.json</code>
+and <code>$out/evidence.json</code>.</li>
 </ol></li>
-<li>This gives <strong>one</strong> canonical OCaml verifier,
+<li><strong>Decoupled rebuilds:</strong> editing
+<code>out_contract</code> (even just <code>policy</code>) only re-runs
+<code>&lt;node&gt;</code> verification, never
+<code>&lt;node&gt;__unverified</code>. On a strict failure,
+<code>&lt;node&gt;</code> prints <code>$out/evidence.json</code> (with
+total offending counts and up to 5 sample values) to stderr before
+exiting <code>1</code>, while <code>&lt;node&gt;__unverified</code>
+stays cached.</li>
+<li>Uncontracted nodes stay a single derivation with no contract lines
+and do not run <code>na_counts</code> collection.</li>
+<li>This gives <strong>one</strong> canonical OCaml verifier
+(<code>src/contract.ml</code> / <code>src/contract.mli</code>),
 <strong>zero</strong> extra R/Python/Julia dependencies in
 <code>tproject.toml</code>, and <strong>T-owned verification</strong> by
 default for almost all cross-language data boundaries.</li>
@@ -307,13 +359,19 @@ installs).</li>
 <li><strong>Phase 3 — Derivation build / execution
 (<code>build_pipeline</code>)</strong>
 <ul>
-<li>Inside the hermetic Nix sandbox: verify inputs -&gt; run node -&gt;
-verify outputs -&gt; write <code>$out/contract.json</code> and
+<li>Inside the hermetic Nix sandbox:
+<code>&lt;node&gt;__contract_pre</code> verifies inputs -&gt;
+<code>&lt;node&gt;__unverified</code> runs the node -&gt;
+<code>&lt;node&gt;</code> verifies outputs and writes
+<code>$out/contract.json</code> and
 <code>$out/evidence.json</code>.</li>
 <li><strong>Content-addressed provenance for free:</strong> because the
-serialized contract is part of the Nix derivation inputs, modifying a
-contract automatically changes the <code>.drv</code> hash and
-invalidates stale cached builds. The Nix store path
+serialized contract is part of the verification derivation inputs,
+modifying a contract automatically changes the public
+<code>&lt;node&gt;</code> <code>.drv</code> hash and invalidates stale
+cached verification without forcing
+<code>&lt;node&gt;__unverified</code> to recompute when only
+<code>out_contract</code> changed. The Nix store path
 (<code>/nix/store/&lt;hash&gt;-&lt;node&gt;</code>) cryptographically
 links source code, inputs, environment, contract, and evidence — stale
 evidence from a different version cannot be silently reused.</li>
@@ -454,18 +512,19 @@ results and trust declarations (<code>t_verified</code> vs
 <code>runtime_verified</code> vs <code>assumed</code>).</li>
 </ol>
 <hr />
-<h2 id="suggested-implementation-roadmap">Suggested Implementation
-Roadmap</h2>
+<h2 id="implementation-roadmap">Implementation Roadmap</h2>
 <table>
 <colgroup>
-<col style="width: 33%" />
-<col style="width: 33%" />
-<col style="width: 33%" />
+<col style="width: 25%" />
+<col style="width: 25%" />
+<col style="width: 25%" />
+<col style="width: 25%" />
 </colgroup>
 <thead>
 <tr>
 <th>Stage</th>
 <th>Scope</th>
+<th>Status</th>
 <th>Value delivered</th>
 </tr>
 </thead>
@@ -475,39 +534,58 @@ Roadmap</h2>
 <td>Declarative T <code>contract(...)</code> values (columns, normalized
 types shared with <code>semantic_type.ml</code> /
 <code>schema_check.ml</code>, <code>na_allowed</code>, bounds, sets,
-uniqueness, row counts, relational invariants, enforcement policy) +
-canonical JSON serialization.</td>
+uniqueness, relational invariants, enforcement policy) + canonical JSON
+serialization behind <code>src/contract.mli</code>.</td>
+<td><strong>Done</strong></td>
 <td>Shared language-independent contract representation.</td>
 </tr>
 <tr>
 <td><strong>2. Pre-build static compatibility
 (<code>t check --schema</code>)</strong></td>
 <td>Check producer <code>out_contract</code> -&gt; consumer
-<code>in_contract</code> entailment (<code>Contract_mismatch</code>
-diagnostic class in <code>diagnostics.mli</code>) and feed
-<code>out_contract</code> into downstream T column checks.</td>
+<code>in_contract</code> entailment (<code>contract_mismatch</code>),
+validate direct-dependency <code>from</code> invariants, reject
+invariants in <code>in_contract</code>, feed <code>out_contract</code>
+into downstream T column checks, and compare native T
+<code>out_contract</code> against inferred schemas.</td>
+<td><strong>Done</strong></td>
 <td>Catches schema/NA/type mismatches across R, Python, Julia, and T
 before any Nix build.</td>
 </tr>
 <tr>
 <td><strong>3. T-owned artifact verifier in Nix
 derivations</strong></td>
-<td>Invoke <code>tBin</code> inside <code>nix_emit_node.ml</code> to
-check Arrow IPC, Parquet, CSV, and JSON artifacts against contracts and
-emit <code>$out/contract.json</code> +
-<code>$out/evidence.json</code>.</td>
+<td>Split contracted nodes into <code>&lt;node&gt;__contract_pre</code>,
+<code>&lt;node&gt;__unverified</code>, and <code>&lt;node&gt;</code>
+derivations invoking <code>t verify</code> on Arrow IPC file format,
+Parquet, CSV, and JSON artifacts; emit <code>$out/contract.json</code>
+and <code>$out/evidence.json</code> with failure counts and samples;
+dump evidence JSON to stderr on strict failure; keep uncontracted nodes
+unchanged.</td>
+<td><strong>Done</strong></td>
 <td>Covers R, Python, Julia, T, and Shell tabular nodes in one OCaml
-implementation with highest trust.</td>
+implementation with highest trust and decoupled rebuilds.</td>
 </tr>
 <tr>
-<td><strong>4. Introspection &amp; provenance integration</strong></td>
-<td>Surface evidence in <code>explain(p.node)</code> and
-<code>t provenance</code> (RO-Crate / SBOM); unify
-<code>r_save_meta</code>/<code>py_save_meta</code>/<code>jl_save_meta</code>
-DataFrame metadata (<code>columns</code>, <code>dtypes</code>,
-<code>na_counts</code>). (<code>pipeline_overview()</code> and
-<code>t-lsp</code> hover integration remain follow-ups.)</td>
-<td>End-to-end observability and auditable provenance.</td>
+<td><strong>4. Introspection, provenance &amp; hardening</strong></td>
+<td>Done: <code>explain(p.node)</code> <code>contract_evidence</code>,
+<code>contract_check(df, contract)</code> (including unary invariants),
+<code>pipeline_overview()</code> /
+<code>pipeline_overview_markdown()</code> <code>contract</code> column,
+<code>t-lsp</code> artifact evidence hover and
+<code>in_contract</code>/<code>out_contract</code> hover docs,
+<code>t provenance</code> (JSON / RO-Crate / SBOM),
+<code>t verify</code> in <code>t --help</code> and
+<code>docs/cli-json-schemas.md</code>, <code>docs/reference/</code>
+pages via <code>t doc</code>, explicit <code>64 MiB</code> size cap
+(<code>--max-bytes</code>), Arrow IPC stream reader
+(<code>garrow_record_batch_stream_reader_new</code>),
+<code>nrow_between</code>/<code>ncol_between</code>/<code>monotonic</code>
+invariants, gated <code>na_counts</code>, <code>t verify</code> CLI
+tests, and R -&gt; Python -&gt; Julia chain tests.</td>
+<td><strong>Done</strong></td>
+<td>End-to-end observability, format coverage, and auditable
+provenance.</td>
 </tr>
 <tr>
 <td><strong>5. Runtime hooks in existing <code>tlang</code>
@@ -515,22 +593,70 @@ packages</strong></td>
 <td>Add opt-in checking helpers to <code>r-package/</code>,
 <code>py-package/</code>, and <code>jl-package/</code> for opaque
 runtime objects (models, matrices, non-Arrow artifacts), emitting
-<code>runtime_verified</code> evidence.</td>
+<code>runtime_verified</code> evidence with runtime and package
+versions.</td>
+<td><strong>Planned</strong></td>
 <td>Extends contracts beyond tabular/Arrow boundaries.</td>
 </tr>
 <tr>
 <td><strong>6. Advanced verification (future)</strong></td>
 <td><code>propcraft</code> test-data synthesis from
-<code>in_contract</code>; static/symbolic proofs for pure
-<code>colcraft</code> subsets (e.g.,
-<code>mutate</code>/<code>arrange</code> proving
+<code>in_contract</code>; streaming verification for artifacts above the
+size cap; static/symbolic proofs for pure <code>colcraft</code> subsets
+(e.g., <code>mutate</code>/<code>arrange</code> proving
 <code>row_count_preserved</code>, <code>drop_na($x)</code> proving
-<code>na_allowed = false</code>).</td>
+<code>na_allowed = false</code>); live LSP
+<code>contract_mismatch</code> diagnostics; cross-column
+predicates.</td>
+<td><strong>Planned</strong></td>
 <td>Upgrades selected guarantees from <code>t_verified</code> to
-<code>static</code> / <code>proven</code>.</td>
+<code>static</code> / <code>proven</code> and removes materialization
+overhead.</td>
 </tr>
 </tbody>
 </table>
+<h3 id="completed-stage-4-follow-ups">Completed Stage 4 Follow-Ups</h3>
+<ul>
+<li><code>pipeline_overview()</code> and
+<code>pipeline_overview_markdown()</code> now include a
+<code>contract</code> column (<code>pass</code>, <code>fail</code>,
+<code>unverified</code>, <code>declared</code>, or
+<code>NA</code>).</li>
+<li><code>t-lsp</code> hover displays <code>Contract</code> status,
+authority, policy, check counts, and first failure detail from
+<code>evidence.json</code>, plus hover docs for <code>in_contract</code>
+and <code>out_contract</code>.</li>
+<li><code>t verify</code> is listed in top-level <code>t --help</code>
+(<code>src/repl.ml</code>), and <code>evidence.json</code> is documented
+in <code>docs/cli-json-schemas.md</code>.</li>
+<li>Standalone <code>docs/reference/</code> pages were generated via
+<code>t doc</code> for <code>contract</code>, <code>col</code>,
+<code>contract_check</code>, <code>contract_to_json</code>,
+<code>row_count_preserved</code>, <code>keys_subset_of</code>,
+<code>nrow_between</code>, <code>ncol_between</code>, and
+<code>monotonic</code>.</li>
+<li><code>Contract.load_artifact_checked</code> enforces an explicit
+default <code>64 MiB</code> on-disk size cap across all formats
+including JSON (overridable via <code>T_VERIFY_MAX_BYTES</code> on nodes
+or <code>t verify --max-bytes N</code>). Oversized artifacts are
+reported as <code>status = "unverified"</code> with check
+<code>artifact_too_large</code> instead of a contract violation.</li>
+<li>Arrow IPC stream format is supported natively via
+<code>caml_arrow_read_ipc_stream</code> /
+<code>caml_arrow_write_ipc_stream</code> (tested end-to-end with a real
+round-trip).</li>
+<li>Unary invariants <code>nrow_between(min, max)</code>,
+<code>ncol_between(min, max)</code>, and
+<code>monotonic(col, direction)</code> work in <code>t verify</code>,
+<code>contract(...)</code>, and shared
+<code>Contract.verify_table_full</code> (used by
+<code>contract_check(...)</code>, which explicitly marks skipped
+relational invariants as <code>unverified</code>).
+<code>monotonic</code> compares <code>int64</code> directly without
+float64 precision loss, counts each <code>NaN</code> as one violation,
+and validates column names statically against declared
+<code>out_contract</code> columns.</li>
+</ul>
 <hr />
 <h2 id="resolved-design-decisions">Resolved Design Decisions</h2>
 <ol type="1">

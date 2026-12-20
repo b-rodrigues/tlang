@@ -114,9 +114,40 @@ Project contains <code>name</code>, <code>version</code>,
 <code>authors</code>, <code>license</code>. Pipeline entries contain
 <code>name</code>, <code>runtime</code>, <code>serializer</code>,
 <code>status</code>, <code>duration_s</code>, <code>output_path</code>,
-<code>command_type</code>, <code>deps</code>, <code>meta</code>. Exit 0
-= success. Exit 1 = error.</li>
+<code>command_type</code>, <code>deps</code>, <code>meta</code>, and
+(when present) <code>contract_evidence</code>. Exit 0 = success. Exit 1
+= error.</li>
+<li><code>t verify</code>: verifies tabular artifacts against contract
+JSON files (<code>--node</code>, <code>--runtime</code>,
+<code>--phase pre|post|all</code>, <code>--pre-evidence</code>,
+<code>--out-contract</code>, <code>--artifact</code>,
+<code>--in-contract DEP=FILE</code>, <code>--dep DEP=PATH</code>,
+<code>--format</code>, <code>--max-bytes</code>,
+<code>--redact-samples</code>, <code>--output|-o</code>; defaults
+<code>--max-bytes</code> from <code>T_VERIFY_MAX_BYTES</code> or
+<code>64 MiB</code>, and <code>--redact-samples</code> from
+<code>T_VERIFY_REDACT_SAMPLES</code>). Writes
+<code>evidence.json</code>:</li>
 </ul>
+<pre><code>{
+  &quot;schema_version&quot;: &quot;1.0&quot;,
+  &quot;node&quot;: string,
+  &quot;policy&quot;: &quot;strict&quot; | &quot;soft&quot; | &quot;warn&quot; | &quot;assume&quot;,
+  &quot;status&quot;: &quot;pass&quot; | &quot;fail&quot; | &quot;unverified&quot;,
+  &quot;authority&quot;: &quot;t_verified&quot; | &quot;assumed&quot;,
+  &quot;inputs&quot;: [ { &quot;node&quot;: string, &quot;contract&quot;: Contract, &quot;verification&quot;: Verification } ],
+  &quot;output&quot;: { &quot;contract&quot;: Contract|null, &quot;verification&quot;: Verification|null },
+  &quot;invariants&quot;: [ CheckEntry ]
+}</code></pre>
+<p>Verification:
+<code>{ "status": "pass"|"fail"|"unverified", "authority": string, "checks": [ CheckEntry ] }</code>.
+CheckEntry:
+<code>{ "name": string, "passed": bool, "message": string, "expected": string|null, "actual": string|null }</code>.
+Exit 0 = pass, <code>unverified</code> (<code>assume</code> or
+<code>artifact_too_large</code> size cap), <code>warn</code>, or
+<code>soft</code> (writes a <code>VError</code> artifact and replaces
+stale <code>meta</code>). Exit 1 = <code>strict</code> failure or
+invalid arguments.</p>
 <h2 id="rules">Rules</h2>
 <ul>
 <li>Do not parse human text. Use <code>--json</code>.</li>

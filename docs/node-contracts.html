@@ -223,10 +223,53 @@ compatibility before a build.</p>
 <p><code>contract(...)</code> takes named arguments only. It returns a
 <code>Contract</code> value.</p>
 <p>Contract invariants can use
-<code>row_count_preserved(from = node)</code> or
-<code>keys_subset_of(from = node, col = "id")</code>. The
-<code>from</code> argument names a node in the same pipeline. It does
-not need to be a variable in the current T scope.</p>
+<code>row_count_preserved(from = node)</code>,
+<code>keys_subset_of(from = node, col = "id")</code>,
+<code>nrow_between(min = 1, max = 1000)</code>,
+<code>ncol_between(min = 2, max = 20)</code>, or
+<code>monotonic(col = "date", direction = "asc")</code>. For relational
+invariants (<code>row_count_preserved</code>,
+<code>keys_subset_of</code>), <code>from</code> names a direct
+dependency node in the same pipeline. <code>nrow_between</code> and
+<code>ncol_between</code> require at least one non-negative bound with
+<code>min &lt;= max</code> (accepting integers or integral floats such
+as <code>1e6</code>). <code>monotonic</code> compares integers without
+float64 precision loss, skips <code>NA</code>, and reports each
+<code>NaN</code> as a single violation.</p>
+<h3 id="verification-limits-formats-and-tooling">Verification Limits,
+Formats, and Tooling</h3>
+<ul>
+<li><strong>Size cap (<code>64 MiB</code> default):</strong>
+<code>t verify</code> checks artifact size on disk before loading across
+IPC, IPC stream, Parquet, CSV, and JSON. Override it with
+<code>env = [T_VERIFY_MAX_BYTES: "268435456"]</code> on a node or
+<code>--max-bytes N</code> on the CLI. When an artifact exceeds the cap,
+verification records <code>status = "unverified"</code> with check
+<code>artifact_too_large</code> and prints a note to stderr instead of
+failing the contract.</li>
+<li><strong>Redacting sample values:</strong> For sensitive microdata,
+set <code>env = [T_VERIFY_REDACT_SAMPLES: "1"]</code> on a node or pass
+<code>--redact-samples</code> to <code>t verify</code>. Evidence records
+violation counts only and omits offending values from
+<code>evidence.json</code> and provenance bundles.</li>
+<li><strong>Arrow IPC stream format:</strong> Both Arrow IPC file format
+(<code>ARROW1</code>) and Arrow IPC stream format are supported natively
+when format detection is <code>"auto"</code>.</li>
+<li><strong>REPL checks (<code>contract_check</code>):</strong> Uses
+<code>Contract.verify_table_full</code>, checking columns and unary
+invariants. If the contract also includes relational invariants
+(<code>row_count_preserved</code>, <code>keys_subset_of</code>),
+<code>contract_check</code> emits a skipped entry and returns
+<code>status = "unverified"</code> instead of silently passing.</li>
+<li><strong>Introspection:</strong> <code>pipeline_overview()</code> and
+<code>pipeline_overview_markdown()</code> include a
+<code>contract</code> column (<code>pass</code>, <code>fail</code>,
+<code>unverified</code>, <code>declared</code>, or <code>NA</code>).
+<code>t-lsp</code> hover renders contract status, authority, policy,
+check counts, and failure or size-cap notes from
+<code>evidence.json</code>, plus hover docs for <code>in_contract</code>
+and <code>out_contract</code>.</li>
+</ul>
 <h3 id="col..."><code>col(...)</code></h3>
 <pre class="t"><code>col(type, na_allowed = true, min = NA, max = NA, in_set = NA, unique = false)</code></pre>
 <p>Build a <code>ColSpec</code> value inside
