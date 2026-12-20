@@ -348,6 +348,15 @@ let format_evidence_lines (ev_json : Yojson.Safe.t) : string list =
        | _ -> ());
       let details =
         let parts = ref [] in
+        (match List.assoc_opt "trust" pairs with
+         | Some (`Assoc tp) ->
+             let rt = Artifact_meta.assoc_str "runtime" tp in
+             let rv = Artifact_meta.assoc_str "runtime_version" tp in
+             (match rt, rv with
+              | Some r, Some v -> parts := (Printf.sprintf "via `%s %s`" r v) :: !parts
+              | Some r, None -> parts := (Printf.sprintf "via `%s`" r) :: !parts
+              | _ -> ())
+         | _ -> ());
         (match authority with Some a -> parts := ("`" ^ a ^ "`") :: !parts | None -> ());
         (match policy with Some p -> parts := ("policy `" ^ p ^ "`") :: !parts | None -> ());
         if !total > 0 then

@@ -657,3 +657,54 @@ end
         @test cfg[1]["serializer"] === nothing
     end
 end
+
+@testset "Runtime Contract Verification (Stage 5)" begin
+    ev = verify_object(
+        Dict("coef" => [1.0, 2.0]),
+        Dict(
+            "has_coef" => o -> haskey(o, "coef"),
+            "two_params" => o -> Dict("passed" => length(o["coef"]) == 2, "message" => "ok", "expected" => 2, "actual" => length(o["coef"])),
+        );
+        node = "fit_jl",
+        packages = ["nonexistent_tlang_test_pkg"],
+    )
+    @test ev["schema_version"] == "1.0"
+    @test ev["node"] == "fit_jl"
+    @test ev["status"] == "pass"
+    @test ev["authority"] == "runtime_verified"
+    @test ev["trust"]["runtime"] == "Julia"
+    @test ev["trust"]["packages"]["nonexistent_tlang_test_pkg"] == "unknown"
+
+    ev_fail = verify_object(
+        Dict{String, Any}(),
+        Dict("ok" => _ -> true, "boom" => _ -> error("broken"));
+        node = "m",
+        policy = "warn",
+    )
+    @test ev_fail["status"] == "fail"
+    @test ev_fail["policy"] == "warn"
+    @test ev_fail["authority"] == "runtime_verified"
+    @test occursin("broken", ev_fail["output"]["verification"]["checks"][1]["message"])
+
+    called = Ref(false)
+    ev_assume = verify_object(
+        nothing,
+        Dict("c" => _ -> (called[] = true; false));
+        policy = "assume",
+    )
+    @test !called[]
+    @test ev_assume["status"] == "unverified"
+    @test ev_assume["authority"] == "assumed"
+    @test isempty(ev_assume["output"]["verification"]["checks"])
+
+    @test_throws ErrorException verify_object(nothing, Dict{String, Function}(); policy = "bogus")
+
+    mktempdir() do tmp_dir
+        path = joinpath(tmp_dir, "evidence.json")
+        write_evidence(ev, path)
+        loaded = read_evidence(path)
+        @test loaded["status"] == "pass"
+        @test loaded["node"] == "fit_jl"
+        @test loaded["authority"] == "runtime_verified"
+    end
+end

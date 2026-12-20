@@ -29,7 +29,7 @@ type check_entry = {
 
 type verification = {
   ver_status : string;       (* "pass" | "fail" | "unverified" *)
-  ver_authority : string;    (* "t_verified" | "assumed" *)
+  ver_authority : string;    (* "t_verified" | "runtime_verified" | "assumed" *)
   ver_checks : check_entry list;
 }
 

@@ -52,7 +52,8 @@ Fix kinds: `rename_column`, `add_node_arg`, `rename_node`, `replace_text`, `sugg
   "node": string,
   "policy": "strict" | "soft" | "warn" | "assume",
   "status": "pass" | "fail" | "unverified",
-  "authority": "t_verified" | "assumed",
+  "authority": "t_verified" | "runtime_verified" | "assumed",
+  "trust": { "runtime": string, "runtime_version": string, "packages": { [pkg]: string } }, // optional; emitted by companion-package runtime hooks
   "inputs": [ { "node": string, "contract": Contract, "verification": Verification } ],
   "output": { "contract": Contract|null, "verification": Verification|null },
   "invariants": [ CheckEntry ]

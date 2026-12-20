@@ -1,3 +1,4 @@
+from .contracts import read_evidence, verify_object, write_evidence
 from .frames import build_log_to_frame, collect_exceptions, list_logs
 from .node_inspect import (
     error_code,
@@ -47,4 +48,7 @@ __all__ = [
     "diff_objects",
     "diff_artifacts",
     "diff_nodes",
+    "verify_object",
+    "write_evidence",
+    "read_evidence",
 ]

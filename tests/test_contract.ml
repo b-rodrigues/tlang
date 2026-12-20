@@ -1016,6 +1016,13 @@ let run_tests pass_count fail_count failures _eval_string eval_string_env test t
     (has_sub hover_unv "**Contract**: `unverified`"
      && has_sub hover_unv "**Contract Note**:"
      && not (has_sub hover_unv "**Contract Failure**:"));
+  let ev_rt_json = Yojson.Safe.from_string
+    {|{"schema_version":"1.0","node":"fit_py","policy":"strict","status":"pass","authority":"runtime_verified","trust":{"runtime":"Python","runtime_version":"3.14.10","packages":{}},"inputs":[],"output":{"contract":null,"verification":{"status":"pass","authority":"runtime_verified","checks":[{"name":"has_coef","passed":true,"message":"ok","expected":null,"actual":null}]}},"invariants":[]}|}
+  in
+  let hover_rt = String.concat "\n" (Lsp_support.format_evidence_lines ev_rt_json) in
+  check "LSP format_evidence_lines renders runtime_verified trust runtime"
+    (has_sub hover_rt "`runtime_verified`"
+     && has_sub hover_rt "via `Python 3.14.10`");
 
   (* ---- High/medium review regressions: int64 precision, NaN, types, bounds, schema, IPC stream ---- *)
   let tbl_i64 = Arrow_table.create [
