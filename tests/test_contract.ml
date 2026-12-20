@@ -1296,6 +1296,40 @@ let run_tests pass_count fail_count failures _eval_string eval_string_env test t
     (has_sub (Yojson.Safe.to_string ev_partial) "\"authority\":\"t_verified\""
      && has_sub (Yojson.Safe.to_string ev_partial) "\"proven_claims\"");
 
+  (* ---- Live LSP contract_mismatch diagnostics ---- *)
+  let lsp_bad_src = {|
+c_out = contract(columns = [income: col("double", na_allowed = true)])
+c_in = contract(columns = [income: col("double", na_allowed = false)])
+p = pipeline {
+  raw = rn(command = <{ data.frame(income = 1.0) }>, out_contract = c_out)
+  fit = pyn(command = <{ raw }>, deps = [raw], in_contract = [raw: c_in])
+}
+|} in
+  let lsp_diags = Lsp_support.static_diagnostics_of_text ~filename:"pipe.t" lsp_bad_src in
+  check "LSP static_diagnostics_of_text flags NA contract_mismatch"
+    (List.exists (fun (d : Diagnostics.diagnostic) ->
+       d.diag_error_class = Diagnostics.Contract_mismatch && has_sub d.diag_message "income") lsp_diags);
+  let lsp_ok_src = {|
+c_ok = contract(columns = [income: col("double", na_allowed = false)])
+p = pipeline {
+  raw = rn(command = <{ data.frame(income = 1.0) }>, out_contract = c_ok)
+  fit = pyn(command = <{ raw }>, deps = [raw], in_contract = [raw: c_ok])
+}
+|} in
+  let lsp_ok_diags = Lsp_support.static_diagnostics_of_text ~filename:"pipe.t" lsp_ok_src in
+  check "LSP static_diagnostics_of_text emits zero contract diagnostics when compatible"
+    (not (List.exists (fun (d : Diagnostics.diagnostic) ->
+       d.diag_error_class = Diagnostics.Contract_mismatch) lsp_ok_diags));
+  let lsp_inv_src = {|
+p = pipeline {
+  raw = rn(command = <{ data.frame(a = 1, b = 2) }>, out_contract = contract(columns = [a: col("int"), b: col("int")], invariants = [col_compare(left = "a", op = "<=", right = "typo_col")]))
+}
+|} in
+  let lsp_inv_diags = Lsp_support.static_diagnostics_of_text ~filename:"pipe.t" lsp_inv_src in
+  check "LSP static_diagnostics_of_text flags inline col_compare column typo"
+    (List.exists (fun (d : Diagnostics.diagnostic) ->
+       d.diag_error_class = Diagnostics.Contract_mismatch && has_sub d.diag_message "typo_col") lsp_inv_diags);
+
   let c_mono_typo : contract = {
     c_name = None;
     c_columns = [{ cc_name = "date"; cc_type = "date"; cc_na_allowed = false; cc_min = None; cc_max = None; cc_in_set = None; cc_unique = false }];
