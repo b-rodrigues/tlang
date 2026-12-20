@@ -945,10 +945,18 @@ let run_tests pass_count fail_count failures _eval_string eval_string_env test t
            let bad_txt = read_all ev_inv_bad in
            check "t verify CLI: nrow_between, ncol_between, monotonic failures reported"
              (rc15 = 1
-              && has_sub bad_txt "invariant:nrow_between"
-              && has_sub bad_txt "invariant:ncol_between"
+              && has_sub bad_txt "invariant:nrow_between:[10,20]"
+              && has_sub bad_txt "invariant:ncol_between:>=5"
               && has_sub bad_txt "invariant:monotonic:val"
-              && has_sub bad_txt "20 -> 15")));
+              && has_sub bad_txt "20 -> 15");
+
+           let ev_inv_red = Filename.concat cli_dir "ev_inv_red.json" in
+           let rc16 = run_verify repl ["--node"; "t"; "--phase"; "post"; "--out-contract"; inv_bad_c; "--artifact"; inv_csv; "--redact-samples"; "-o"; ev_inv_red] in
+           let red_txt = read_all ev_inv_red in
+           check "t verify CLI: --redact-samples hides offending sample values"
+             (rc16 = 1
+              && has_sub red_txt "redacted"
+              && not (has_sub red_txt "20 -> 15"))));
 
   (* ---- New unary invariants: JSON round-trip, DESC, NA skipping, invalid dir, REPL ---- *)
   let inv_c : contract = {
@@ -1075,6 +1083,21 @@ let run_tests pass_count fail_count failures _eval_string eval_string_env test t
   in
   check "contract_check marks skipped relational invariant as unverified"
     (has_sub rel_skip_res "\"unverified\"" && has_sub rel_skip_res "skipped");
+
+  check "invariant_check_name suffixes all invariant kinds consistently"
+    (Contract.invariant_check_name (InvRowCountPreserved { from_node = Some "raw" }) = "invariant:row_count_preserved:raw"
+     && Contract.invariant_check_name (InvRowCountPreserved { from_node = None }) = "invariant:row_count_preserved"
+     && Contract.invariant_check_name (InvKeysSubsetOf { from_node = Some "raw"; col = "id" }) = "invariant:keys_subset_of:id"
+     && Contract.invariant_check_name (InvNrowBetween { min_rows = Some 1; max_rows = Some 5 }) = "invariant:nrow_between:[1,5]"
+     && Contract.invariant_check_name (InvNcolBetween { min_cols = Some 2; max_cols = None }) = "invariant:ncol_between:>=2"
+     && Contract.invariant_check_name (InvMonotonic { col = "ts"; direction = "asc" }) = "invariant:monotonic:ts");
+
+  let v_red_tbl = Contract.verify_table ~authority:"t_verified" ~redact_samples:true nullable_rules tbl_multi_bad in
+  let red_msgs = String.concat " | " (List.map (fun (e : Contract.check_entry) -> e.chk_message) v_red_tbl.ver_checks) in
+  check "verify_table ~redact_samples omits offending values for unique/bounds/in_set"
+    (has_sub red_msgs "samples redacted"
+     && not (has_sub red_msgs "bad1")
+     && not (has_sub red_msgs "bad2"));
 
   let c_mono_typo : contract = {
     c_name = None;

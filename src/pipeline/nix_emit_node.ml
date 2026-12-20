@@ -537,12 +537,15 @@ let emit_node (name, expr) deps all_pipeline_node_names import_lines runtime ser
         ) [] c.c_invariants
   in
   let verify_max_bytes_attr =
-    match List.assoc_opt "T_VERIFY_MAX_BYTES" env_vars with
-    | Some v ->
-        (match env_value_to_string v with
-         | Some s -> Printf.sprintf "    T_VERIFY_MAX_BYTES = %s;\n" (nix_double_quote s)
-         | None -> "")
-    | None -> ""
+    let forward key =
+      match List.assoc_opt key env_vars with
+      | Some v ->
+          (match env_value_to_string v with
+           | Some s -> Printf.sprintf "    %s = %s;\n" key (nix_double_quote s)
+           | None -> "")
+      | None -> ""
+    in
+    forward "T_VERIFY_MAX_BYTES" ^ forward "T_VERIFY_REDACT_SAMPLES"
   in
   let verify_max_bytes_arg = "${T_VERIFY_MAX_BYTES:+--max-bytes \"$T_VERIFY_MAX_BYTES\"}" in
   let pre_contract_drv =

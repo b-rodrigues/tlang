@@ -409,9 +409,25 @@ let find_column_data (tbl : Arrow_table.t) (name : string) =
 let find_arrow_type (tbl : Arrow_table.t) (name : string) =
   List.assoc_opt name tbl.Arrow_table.schema
 
+let range_suffix lo_opt hi_opt =
+  match lo_opt, hi_opt with
+  | Some lo, Some hi -> Printf.sprintf "[%d,%d]" lo hi
+  | Some lo, None -> Printf.sprintf ">=%d" lo
+  | None, Some hi -> Printf.sprintf "<=%d" hi
+  | None, None -> "any"
+
+let invariant_check_name = function
+  | InvRowCountPreserved { from_node = Some d } -> "invariant:row_count_preserved:" ^ d
+  | InvRowCountPreserved { from_node = None } -> "invariant:row_count_preserved"
+  | InvKeysSubsetOf { col; _ } -> "invariant:keys_subset_of:" ^ col
+  | InvNrowBetween { min_rows; max_rows } -> "invariant:nrow_between:" ^ range_suffix min_rows max_rows
+  | InvNcolBetween { min_cols; max_cols } -> "invariant:ncol_between:" ^ range_suffix min_cols max_cols
+  | InvMonotonic { col; _ } -> "invariant:monotonic:" ^ col
+
 (* Verify a table against a contract. Returns checks; assumed policy yields
-   no checks (status unverified). *)
-let verify_table ~(authority : string) (c : contract) (tbl : Arrow_table.t) : verification =
+   no checks (status unverified). When [redact_samples] is true, failure messages
+   and actual strings record counts only without leaking sample data values. *)
+let verify_table ~(authority : string) ?(redact_samples = false) (c : contract) (tbl : Arrow_table.t) : verification =
   if c.c_policy = PolicyAssume then
     { ver_status = "unverified"; ver_authority = "assumed"; ver_checks = [] }
   else begin
@@ -485,6 +501,11 @@ let verify_table ~(authority : string) (c : contract) (tbl : Arrow_table.t) : ve
               add ("column:" ^ col_label ^ ":unique") true
                 (Printf.sprintf "Column `%s` values are unique." col_label)
                 (Some "unique") (Some "unique")
+            else if redact_samples then
+              add ("column:" ^ col_label ^ ":unique") false
+                (Printf.sprintf "Column `%s` contains %d duplicate value(s) (samples redacted)."
+                   col_label !dup_count)
+                (Some "unique") (Some (Printf.sprintf "%d duplicate(s) (redacted)" !dup_count))
             else
               let samples = String.concat ", " (List.rev !dup_samples) in
               add ("column:" ^ col_label ^ ":unique") false
@@ -540,6 +561,11 @@ let verify_table ~(authority : string) (c : contract) (tbl : Arrow_table.t) : ve
                   add ("column:" ^ col_label ^ ":bounds") true
                     (Printf.sprintf "Column `%s` respects declared bounds." col_label)
                     (Some "within bounds") (Some "within bounds")
+                else if redact_samples then
+                  add ("column:" ^ col_label ^ ":bounds") false
+                    (Printf.sprintf "Column `%s` has %d value(s) violating declared bounds (samples redacted)."
+                       col_label !bad_count)
+                    (Some "within bounds") (Some (Printf.sprintf "%d violation(s) (redacted)" !bad_count))
                 else
                   let samples = String.concat ", " (List.rev !bad_samples) in
                   add ("column:" ^ col_label ^ ":bounds") false
@@ -569,6 +595,11 @@ let verify_table ~(authority : string) (c : contract) (tbl : Arrow_table.t) : ve
                 add ("column:" ^ col_label ^ ":in_set") true
                   (Printf.sprintf "Column `%s` values are within the declared set." col_label)
                   (Some (String.concat "," allowed)) (Some "within set")
+              else if redact_samples then
+                add ("column:" ^ col_label ^ ":in_set") false
+                  (Printf.sprintf "Column `%s` has %d value(s) not in the declared set [%s] (samples redacted)."
+                     col_label !invalid_count (String.concat ", " allowed))
+                  (Some (String.concat "," allowed)) (Some (Printf.sprintf "%d invalid (redacted)" !invalid_count))
               else
                 let samples = String.concat ", " (List.rev !invalid_samples) in
                 add ("column:" ^ col_label ^ ":in_set") false
@@ -582,11 +613,12 @@ let verify_table ~(authority : string) (c : contract) (tbl : Arrow_table.t) : ve
     let pass = List.for_all (fun e -> e.chk_passed) ver_checks in
     { ver_status = (if pass then "pass" else "fail"); ver_authority = authority; ver_checks }
   end
-let verify_invariants ~(out_table : Arrow_table.t) ~(dep_tables : (string * Arrow_table.t) list)
+let verify_invariants ?(redact_samples = false) ~(out_table : Arrow_table.t) ~(dep_tables : (string * Arrow_table.t) list)
     (c : contract) : check_entry list =
   if c.c_policy = PolicyAssume then []
   else
     List.map (fun inv ->
+      let chk_name = invariant_check_name inv in
       match inv with
       | InvRowCountPreserved { from_node } ->
           let dep_name = from_node in
@@ -597,12 +629,12 @@ let verify_invariants ~(out_table : Arrow_table.t) ~(dep_tables : (string * Arro
           in
           (match find_dep () with
            | None ->
-               { chk_name = "invariant:row_count_preserved"; chk_passed = false;
+               { chk_name; chk_passed = false;
                  chk_message = "Cannot verify row_count_preserved: no upstream dep artifact is available.";
                  chk_expected = None; chk_actual = None }
            | Some dep_tbl ->
                let ok = out_table.Arrow_table.nrows = dep_tbl.Arrow_table.nrows in
-               { chk_name = "invariant:row_count_preserved"; chk_passed = ok;
+               { chk_name; chk_passed = ok;
                  chk_message =
                    Printf.sprintf "Output has %d row(s); upstream has %d row(s)."
                      out_table.Arrow_table.nrows dep_tbl.Arrow_table.nrows;
@@ -616,34 +648,42 @@ let verify_invariants ~(out_table : Arrow_table.t) ~(dep_tables : (string * Arro
           in
           (match find_dep (), find_column_data out_table col with
            | None, _ ->
-               { chk_name = "invariant:keys_subset_of"; chk_passed = false;
+               { chk_name; chk_passed = false;
                  chk_message = "Cannot verify keys_subset_of: no upstream dep artifact is available.";
                  chk_expected = None; chk_actual = None }
            | _, None ->
-               { chk_name = "invariant:keys_subset_of"; chk_passed = false;
+               { chk_name; chk_passed = false;
                  chk_message = Printf.sprintf "Output column `%s` for keys_subset_of is missing." col;
                  chk_expected = None; chk_actual = None }
            | Some dep_tbl, Some out_data ->
                (match find_column_data dep_tbl col with
                 | None ->
-                    { chk_name = "invariant:keys_subset_of"; chk_passed = false;
+                    { chk_name; chk_passed = false;
                       chk_message = Printf.sprintf "Upstream column `%s` for keys_subset_of is missing." col;
                       chk_expected = None; chk_actual = None }
                 | Some dep_data ->
                     let dep_keys = Hashtbl.create 32 in
                     Array.iter (fun s -> if not (is_none s) then Hashtbl.replace dep_keys (scalar_to_string s) ()) (column_scalars dep_data);
+                    let outlier_count = ref 0 in
                     let outlier = ref None in
                     Array.iter (fun s ->
-                      if !outlier = None && not (is_none s) then
+                      if not (is_none s) then
                         let k = scalar_to_string s in
-                        if not (Hashtbl.mem dep_keys k) then outlier := Some k) (column_scalars out_data);
+                        if not (Hashtbl.mem dep_keys k) then begin
+                          incr outlier_count;
+                          if !outlier = None then outlier := Some k
+                        end) (column_scalars out_data);
                     (match !outlier with
                      | None ->
-                         { chk_name = "invariant:keys_subset_of"; chk_passed = true;
+                         { chk_name; chk_passed = true;
                            chk_message = Printf.sprintf "Column `%s` keys are a subset of the upstream keys." col;
                            chk_expected = None; chk_actual = None }
+                     | Some _ when redact_samples ->
+                         { chk_name; chk_passed = false;
+                           chk_message = Printf.sprintf "Column `%s` contains %d key(s) not present upstream (samples redacted)." col !outlier_count;
+                           chk_expected = None; chk_actual = Some (Printf.sprintf "%d missing (redacted)" !outlier_count) }
                      | Some k ->
-                         { chk_name = "invariant:keys_subset_of"; chk_passed = false;
+                         { chk_name; chk_passed = false;
                            chk_message = Printf.sprintf "Column `%s` contains key `%s` not present upstream." col k;
                            chk_expected = None; chk_actual = Some k })))
       | InvNrowBetween { min_rows; max_rows } ->
@@ -665,7 +705,7 @@ let verify_invariants ~(out_table : Arrow_table.t) ~(dep_tables : (string * Arro
             | None, Some hi -> Printf.sprintf "Output has %d row(s); expected <= %d." n hi
             | None, None -> Printf.sprintf "Output has %d row(s)." n
           in
-          { chk_name = "invariant:nrow_between"; chk_passed = ok; chk_message = msg;
+          { chk_name; chk_passed = ok; chk_message = msg;
             chk_expected = expected_str; chk_actual = Some (string_of_int n) }
       | InvNcolBetween { min_cols; max_cols } ->
           let n = List.length out_table.Arrow_table.schema in
@@ -686,7 +726,7 @@ let verify_invariants ~(out_table : Arrow_table.t) ~(dep_tables : (string * Arro
             | None, Some hi -> Printf.sprintf "Output has %d column(s); expected <= %d." n hi
             | None, None -> Printf.sprintf "Output has %d column(s)." n
           in
-          { chk_name = "invariant:ncol_between"; chk_passed = ok; chk_message = msg;
+          { chk_name; chk_passed = ok; chk_message = msg;
             chk_expected = expected_str; chk_actual = Some (string_of_int n) }
       | InvMonotonic { col; direction } ->
           let asc = direction = "asc" in
@@ -741,21 +781,25 @@ let verify_invariants ~(out_table : Arrow_table.t) ~(dep_tables : (string * Arro
                  end
                ) scalars;
                if !bad_count = 0 then
-                 { chk_name = "invariant:monotonic:" ^ col; chk_passed = true;
+                 { chk_name; chk_passed = true;
                    chk_message = Printf.sprintf "Column `%s` is monotonic (%s)." col direction;
                    chk_expected = Some direction; chk_actual = Some direction }
+               else if redact_samples then
+                 { chk_name; chk_passed = false;
+                   chk_message = Printf.sprintf "Column `%s` violates monotonic (%s) at %d transition(s) (samples redacted)." col direction !bad_count;
+                   chk_expected = Some direction; chk_actual = Some (Printf.sprintf "%d violations (redacted)" !bad_count) }
                else
                  let samples = String.concat ", " (List.rev !bad_samples) in
-                 { chk_name = "invariant:monotonic:" ^ col; chk_passed = false;
+                 { chk_name; chk_passed = false;
                    chk_message = Printf.sprintf "Column `%s` violates monotonic (%s) at %d transition(s) (samples: %s)." col direction !bad_count samples;
                    chk_expected = Some direction; chk_actual = Some (Printf.sprintf "%d violations: %s" !bad_count samples) })
     ) c.c_invariants
 
-let verify_table_full ~(authority : string) ?(dep_tables = []) (c : contract) (tbl : Arrow_table.t) : verification =
+let verify_table_full ~(authority : string) ?(redact_samples = false) ?(dep_tables = []) (c : contract) (tbl : Arrow_table.t) : verification =
   if c.c_policy = PolicyAssume then
     { ver_status = "unverified"; ver_authority = "assumed"; ver_checks = [] }
   else
-    let base = verify_table ~authority c tbl in
+    let base = verify_table ~authority ~redact_samples c tbl in
     let unary_invs, rel_invs =
       List.partition (function
         | InvNrowBetween _ | InvNcolBetween _ | InvMonotonic _ -> true
@@ -763,25 +807,27 @@ let verify_table_full ~(authority : string) ?(dep_tables = []) (c : contract) (t
     in
     let unary_checks =
       if unary_invs = [] then []
-      else verify_invariants ~out_table:tbl ~dep_tables { c with c_invariants = unary_invs }
+      else verify_invariants ~redact_samples ~out_table:tbl ~dep_tables { c with c_invariants = unary_invs }
     in
     let rel_checks, has_skipped_rel =
       if rel_invs = [] then ([], false)
       else if dep_tables <> [] then
-        (verify_invariants ~out_table:tbl ~dep_tables { c with c_invariants = rel_invs }, false)
+        (verify_invariants ~redact_samples ~out_table:tbl ~dep_tables { c with c_invariants = rel_invs }, false)
       else
         let skipped =
-          List.map (function
+          List.map (fun inv ->
+            let chk_name = invariant_check_name inv in
+            match inv with
             | InvRowCountPreserved { from_node } ->
-                { chk_name = "invariant:row_count_preserved"; chk_passed = false;
+                { chk_name; chk_passed = false;
                   chk_message = "Skipped in local check: relational invariant requires upstream dependency artifact.";
                   chk_expected = from_node; chk_actual = Some "skipped" }
             | InvKeysSubsetOf { from_node; col } ->
-                { chk_name = "invariant:keys_subset_of"; chk_passed = false;
+                { chk_name; chk_passed = false;
                   chk_message = Printf.sprintf "Skipped in local check: relational invariant on `%s` requires upstream dependency artifact." col;
                   chk_expected = from_node; chk_actual = Some "skipped" }
             | InvNrowBetween _ | InvNcolBetween _ | InvMonotonic _ ->
-                { chk_name = "invariant:unknown"; chk_passed = true;
+                { chk_name; chk_passed = true;
                   chk_message = ""; chk_expected = None; chk_actual = None }) rel_invs
         in
         (skipped, true)
@@ -1049,7 +1095,7 @@ let evidence_to_json ~node ~(inputs : (string * contract * verification) list)
 
 (* ---------- Verification orchestration (shared by CLI and tests) ---------- *)
 
-let verify_contract_against_artifact ~(authority : string) ?(max_bytes = default_max_artifact_bytes) (c : contract) ~format ~artifact :
+let verify_contract_against_artifact ~(authority : string) ?(redact_samples = false) ?(max_bytes = default_max_artifact_bytes) (c : contract) ~format ~artifact :
     (verification * Arrow_table.t option, string) result =
   if c.c_policy = PolicyAssume then
     Ok ({ ver_status = "unverified"; ver_authority = "assumed"; ver_checks = [] }, None)
@@ -1071,4 +1117,4 @@ let verify_contract_against_artifact ~(authority : string) ?(max_bytes = default
                 chk_expected = Some "readable tabular artifact"; chk_actual = Some msg;
               }] }, None)
     | Ok tbl ->
-        Ok (verify_table ~authority c tbl, Some tbl)
+        Ok (verify_table ~authority ~redact_samples c tbl, Some tbl)

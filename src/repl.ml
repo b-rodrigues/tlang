@@ -12,6 +12,21 @@ let history_file =
 
 let max_history_length = 1000
 
+type verify_opts = {
+  vo_node : string option;
+  vo_runtime : string option;
+  vo_phase : string;
+  vo_pre_evidence : string option;
+  vo_out_contract : string option;
+  vo_artifact : string option;
+  vo_in_contracts : (string * string) list;
+  vo_deps : (string * string) list;
+  vo_format : string;
+  vo_max_bytes : int;
+  vo_redact_samples : bool;
+  vo_output : string option;
+}
+
 let () =
   ignore (LNoise.history_set ~max_length:max_history_length);
   ignore (LNoise.history_load ~filename:history_file)
@@ -2092,49 +2107,65 @@ let () =
            | _ -> Contract.default_max_artifact_bytes)
       | None -> Contract.default_max_artifact_bytes
     in
-    let initial_opts = (None, None, "all", None, None, None, [], [], "auto", default_max_bytes, None) in
-    let rec parse_opts (node, runtime, phase, pre_evidence, out_contract, artifact, in_contracts, deps, format, max_bytes, output) = function
-      | [] -> Ok (node, runtime, phase, pre_evidence, out_contract, artifact, List.rev in_contracts, List.rev deps, format, max_bytes, output)
-      | "--node" :: v :: tl -> parse_opts (Some v, runtime, phase, pre_evidence, out_contract, artifact, in_contracts, deps, format, max_bytes, output) tl
-      | "--runtime" :: v :: tl -> parse_opts (node, Some v, phase, pre_evidence, out_contract, artifact, in_contracts, deps, format, max_bytes, output) tl
+    let default_redact_samples =
+      match Sys.getenv_opt "T_VERIFY_REDACT_SAMPLES" with
+      | Some s ->
+          let v = String.lowercase_ascii (String.trim s) in
+          v = "1" || v = "true" || v = "yes"
+      | None -> false
+    in
+    let initial_opts = {
+      vo_node = None; vo_runtime = None; vo_phase = "all";
+      vo_pre_evidence = None; vo_out_contract = None; vo_artifact = None;
+      vo_in_contracts = []; vo_deps = []; vo_format = "auto";
+      vo_max_bytes = default_max_bytes; vo_redact_samples = default_redact_samples;
+      vo_output = None;
+    } in
+    let rec parse_opts opts = function
+      | [] -> Ok { opts with vo_in_contracts = List.rev opts.vo_in_contracts; vo_deps = List.rev opts.vo_deps }
+      | "--node" :: v :: tl -> parse_opts { opts with vo_node = Some v } tl
+      | "--runtime" :: v :: tl -> parse_opts { opts with vo_runtime = Some v } tl
       | "--phase" :: v :: tl ->
           (match v with
-           | "pre" | "post" | "all" ->
-               parse_opts (node, runtime, v, pre_evidence, out_contract, artifact, in_contracts, deps, format, max_bytes, output) tl
+           | "pre" | "post" | "all" -> parse_opts { opts with vo_phase = v } tl
            | _ -> Error (Printf.sprintf "Invalid `--phase` value `%s`. Valid values: pre, post, all." v))
-      | "--pre-evidence" :: v :: tl -> parse_opts (node, runtime, phase, Some v, out_contract, artifact, in_contracts, deps, format, max_bytes, output) tl
-      | "--out-contract" :: v :: tl -> parse_opts (node, runtime, phase, pre_evidence, Some v, artifact, in_contracts, deps, format, max_bytes, output) tl
-      | "--artifact" :: v :: tl -> parse_opts (node, runtime, phase, pre_evidence, out_contract, Some v, in_contracts, deps, format, max_bytes, output) tl
+      | "--pre-evidence" :: v :: tl -> parse_opts { opts with vo_pre_evidence = Some v } tl
+      | "--out-contract" :: v :: tl -> parse_opts { opts with vo_out_contract = Some v } tl
+      | "--artifact" :: v :: tl -> parse_opts { opts with vo_artifact = Some v } tl
       | "--in-contract" :: v :: tl ->
           (match String.index_opt v '=' with
            | Some i ->
                let dep = String.sub v 0 i in
                let path = String.sub v (i + 1) (String.length v - i - 1) in
-               parse_opts (node, runtime, phase, pre_evidence, out_contract, artifact, (dep, path) :: in_contracts, deps, format, max_bytes, output) tl
+               parse_opts { opts with vo_in_contracts = (dep, path) :: opts.vo_in_contracts } tl
            | None -> Error "--in-contract expects DEP=FILE")
       | "--dep" :: v :: tl ->
           (match String.index_opt v '=' with
            | Some i ->
                let dep = String.sub v 0 i in
                let path = String.sub v (i + 1) (String.length v - i - 1) in
-               parse_opts (node, runtime, phase, pre_evidence, out_contract, artifact, in_contracts, (dep, path) :: deps, format, max_bytes, output) tl
+               parse_opts { opts with vo_deps = (dep, path) :: opts.vo_deps } tl
            | None -> Error "--dep expects DEP=PATH")
-      | "--format" :: v :: tl -> parse_opts (node, runtime, phase, pre_evidence, out_contract, artifact, in_contracts, deps, v, max_bytes, output) tl
+      | "--format" :: v :: tl -> parse_opts { opts with vo_format = v } tl
       | "--max-bytes" :: v :: tl ->
           (match int_of_string_opt v with
-           | Some n when n > 0 ->
-               parse_opts (node, runtime, phase, pre_evidence, out_contract, artifact, in_contracts, deps, format, n, output) tl
+           | Some n when n > 0 -> parse_opts { opts with vo_max_bytes = n } tl
            | _ -> Error (Printf.sprintf "Invalid `--max-bytes` value `%s`. Expected a positive integer." v))
-      | ("--output" | "-o") :: v :: tl -> parse_opts (node, runtime, phase, pre_evidence, out_contract, artifact, in_contracts, deps, format, max_bytes, Some v) tl
+      | "--redact-samples" :: tl -> parse_opts { opts with vo_redact_samples = true } tl
+      | ("--output" | "-o") :: v :: tl -> parse_opts { opts with vo_output = Some v } tl
       | (("--node" | "--runtime" | "--phase" | "--pre-evidence" | "--out-contract" | "--artifact" | "--in-contract" | "--dep" | "--format" | "--max-bytes" | "--output" | "-o") as flag) :: [] ->
           Error (Printf.sprintf "Flag `%s` requires a value." flag)
       | arg :: _ -> Error (Printf.sprintf "Unknown argument `%s` for `t verify`." arg)
     in
     match parse_opts initial_opts rest with
     | Error msg ->
-        Printf.eprintf "t verify error: %s\nUsage: t verify [--node NAME] [--runtime RT] [--phase pre|post|all] [--pre-evidence FILE] [--out-contract FILE] [--artifact PATH] [--in-contract DEP=FILE]... [--dep DEP=PATH]... [--format FMT] [--max-bytes N] [--output|-o PATH]\n" msg;
+        Printf.eprintf "t verify error: %s\nUsage: t verify [--node NAME] [--runtime RT] [--phase pre|post|all] [--pre-evidence FILE] [--out-contract FILE] [--artifact PATH] [--in-contract DEP=FILE]... [--dep DEP=PATH]... [--format FMT] [--max-bytes N] [--redact-samples] [--output|-o PATH]\n" msg;
         exit 1
-    | Ok (node_opt, _runtime_opt, phase, pre_evidence_path, out_contract_path, artifact_opt, in_contract_specs, dep_specs, format, max_bytes, output) ->
+    | Ok { vo_node = node_opt; vo_runtime = _runtime_opt; vo_phase = phase;
+           vo_pre_evidence = pre_evidence_path; vo_out_contract = out_contract_path;
+           vo_artifact = artifact_opt; vo_in_contracts = in_contract_specs;
+           vo_deps = dep_specs; vo_format = format; vo_max_bytes = max_bytes;
+           vo_redact_samples = redact_samples; vo_output = output } ->
         let node = match node_opt with Some n -> n | None -> "node" in
         let dep_map = dep_specs in
         let input_results =
@@ -2159,7 +2190,7 @@ let () =
                                                  chk_expected = None; chk_actual = None }] } in
                        (dep, c, v)
                    | Some art_path ->
-                       let v = match Contract.verify_contract_against_artifact ~authority:"t_verified" ~max_bytes c ~format ~artifact:art_path with
+                       let v = match Contract.verify_contract_against_artifact ~authority:"t_verified" ~redact_samples ~max_bytes c ~format ~artifact:art_path with
                          | Ok (v, _) -> v
                          | Error msg -> { Contract.ver_status = "fail"; ver_authority = "t_verified";
                                           ver_checks = [{ Contract.chk_name = "verify"; chk_passed = false;
@@ -2197,7 +2228,7 @@ let () =
                      if c.Ast.c_policy = Ast.PolicyAssume then
                        Some ({ Contract.ver_status = "unverified"; ver_authority = "assumed"; ver_checks = [] }, None)
                      else
-                       (match Contract.verify_contract_against_artifact ~authority:"t_verified" ~max_bytes c ~format ~artifact:art_path with
+                       (match Contract.verify_contract_against_artifact ~authority:"t_verified" ~redact_samples ~max_bytes c ~format ~artifact:art_path with
                         | Ok (v, tbl_opt) -> Some (v, tbl_opt)
                         | Error msg ->
                             Some ({ Contract.ver_status = "fail"; ver_authority = "t_verified";
@@ -2248,7 +2279,7 @@ let () =
                  match out_contract_opt, out_table with
                  | Some c, _ when c.Ast.c_policy = Ast.PolicyAssume -> []
                  | Some c, Some tbl ->
-                     let raw_checks = Contract.verify_invariants ~out_table:tbl ~dep_tables c in
+                     let raw_checks = Contract.verify_invariants ~redact_samples ~out_table:tbl ~dep_tables c in
                      (* Surface the real load/size-cap error when an upstream dep failed to load. *)
                      List.map2 (fun inv chk ->
                        if chk.Contract.chk_passed then chk
@@ -2270,25 +2301,27 @@ let () =
                          | Ast.InvNrowBetween _ | Ast.InvNcolBetween _ | Ast.InvMonotonic _ -> chk
                      ) c.Ast.c_invariants raw_checks
                  | Some c, None ->
-                     List.map (function
+                     List.map (fun inv ->
+                       let chk_name = Contract.invariant_check_name inv in
+                       match inv with
                        | Ast.InvRowCountPreserved { from_node } ->
-                           { Contract.chk_name = "invariant:row_count_preserved"; chk_passed = false;
+                           { Contract.chk_name; chk_passed = false;
                              chk_message = "Cannot verify invariant: output artifact is not a readable table.";
                              chk_expected = from_node; chk_actual = None }
                        | Ast.InvKeysSubsetOf { from_node; col } ->
-                           { Contract.chk_name = "invariant:keys_subset_of"; chk_passed = false;
+                           { Contract.chk_name; chk_passed = false;
                              chk_message = Printf.sprintf "Cannot verify invariant for column `%s`: output artifact is not a readable table." col;
                              chk_expected = from_node; chk_actual = None }
                        | Ast.InvNrowBetween _ ->
-                           { Contract.chk_name = "invariant:nrow_between"; chk_passed = false;
+                           { Contract.chk_name; chk_passed = false;
                              chk_message = "Cannot verify invariant: output artifact is not a readable table.";
                              chk_expected = None; chk_actual = None }
                        | Ast.InvNcolBetween _ ->
-                           { Contract.chk_name = "invariant:ncol_between"; chk_passed = false;
+                           { Contract.chk_name; chk_passed = false;
                              chk_message = "Cannot verify invariant: output artifact is not a readable table.";
                              chk_expected = None; chk_actual = None }
                        | Ast.InvMonotonic { col; direction } ->
-                           { Contract.chk_name = "invariant:monotonic:" ^ col; chk_passed = false;
+                           { Contract.chk_name; chk_passed = false;
                              chk_message = Printf.sprintf "Cannot verify invariant for column `%s`: output artifact is not a readable table." col;
                              chk_expected = Some direction; chk_actual = None }) c.c_invariants
                  | None, _ -> []

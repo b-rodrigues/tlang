@@ -36,14 +36,18 @@ type verification = {
 val check_entry_json : check_entry -> Yojson.Safe.t
 val verification_has_failure : verification -> bool
 
-val verify_table : authority:string -> contract -> Arrow_table.t -> verification
+val invariant_check_name : contract_invariant -> string
+
+val verify_table : authority:string -> ?redact_samples:bool -> contract -> Arrow_table.t -> verification
 val verify_table_full :
   authority:string ->
+  ?redact_samples:bool ->
   ?dep_tables:(string * Arrow_table.t) list ->
   contract ->
   Arrow_table.t ->
   verification
 val verify_invariants :
+  ?redact_samples:bool ->
   out_table:Arrow_table.t ->
   dep_tables:(string * Arrow_table.t) list ->
   contract ->
@@ -71,6 +75,7 @@ val evidence_to_json :
 
 val verify_contract_against_artifact :
   authority:string ->
+  ?redact_samples:bool ->
   ?max_bytes:int ->
   contract ->
   format:string ->
