@@ -291,6 +291,9 @@ and column_contract = {
 and contract_invariant =
   | InvRowCountPreserved of { from_node : string option }
   | InvKeysSubsetOf of { from_node : string option; col : string }
+  | InvNrowBetween of { min_rows : int option; max_rows : int option }
+  | InvNcolBetween of { min_cols : int option; max_cols : int option }
+  | InvMonotonic of { col : string; direction : string }
 
 and contract = {
   c_name : string option;

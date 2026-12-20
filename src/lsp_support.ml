@@ -303,6 +303,67 @@ let escape_inline_code s =
   ) s;
   Buffer.contents b
 
+let format_evidence_lines (ev_json : Yojson.Safe.t) : string list =
+  match ev_json with
+  | `Assoc pairs ->
+      let status = Option.value ~default:"unknown" (Artifact_meta.assoc_str "status" pairs) in
+      let authority = Artifact_meta.assoc_str "authority" pairs in
+      let policy = Artifact_meta.assoc_str "policy" pairs in
+      let total = ref 0 in
+      let passed = ref 0 in
+      let first_fail = ref None in
+      let record_check = function
+        | `Assoc cp ->
+            incr total;
+            let ok = match List.assoc_opt "passed" cp with Some (`Bool b) -> b | _ -> false in
+            if ok then incr passed
+            else if !first_fail = None then
+              first_fail := Artifact_meta.assoc_str "message" cp
+        | _ -> ()
+      in
+      let record_ver = function
+        | `Assoc vp ->
+            (match List.assoc_opt "checks" vp with
+             | Some (`List cs) -> List.iter record_check cs
+             | _ -> ())
+        | _ -> ()
+      in
+      (match List.assoc_opt "inputs" pairs with
+       | Some (`List ins) ->
+           List.iter (function
+             | `Assoc ip ->
+                 (match List.assoc_opt "verification" ip with
+                  | Some v -> record_ver v
+                  | None -> ())
+             | _ -> ()) ins
+       | _ -> ());
+      (match List.assoc_opt "output" pairs with
+       | Some (`Assoc op) ->
+           (match List.assoc_opt "verification" op with
+            | Some v -> record_ver v
+            | None -> ())
+       | _ -> ());
+      (match List.assoc_opt "invariants" pairs with
+       | Some (`List invs) -> List.iter record_check invs
+       | _ -> ());
+      let details =
+        let parts = ref [] in
+        (match authority with Some a -> parts := ("`" ^ a ^ "`") :: !parts | None -> ());
+        (match policy with Some p -> parts := ("policy `" ^ p ^ "`") :: !parts | None -> ());
+        if !total > 0 then
+          parts := (Printf.sprintf "%d/%d checks passed" !passed !total) :: !parts;
+        match List.rev !parts with
+        | [] -> ""
+        | ps -> " (" ^ String.concat ", " ps ^ ")"
+      in
+      let lines = [Printf.sprintf "- **Contract**: `%s`%s" status details] in
+      (match !first_fail with
+       | Some msg when status = "unverified" ->
+           lines @ [Printf.sprintf "- **Contract Note**: `%s`" (escape_inline_code msg)]
+       | Some msg -> lines @ [Printf.sprintf "- **Contract Failure**: `%s`" (escape_inline_code msg)]
+       | None -> lines)
+  | _ -> []
+
 let artifact_hover_markdown ~file_path ~node_name : string option =
   let dir = Filename.dirname file_path in
   let parent = Filename.dirname dir in
@@ -334,6 +395,9 @@ let artifact_hover_markdown ~file_path ~node_name : string option =
        | Some p ->
            (match Artifact_meta.read_meta_assoc_of_artifact p with
             | Some mp -> lines := !lines @ format_meta_lines mp
+            | None -> ());
+           (match Artifact_meta.read_evidence_json_of_artifact p with
+            | Some ev -> lines := !lines @ format_evidence_lines ev
             | None -> ())
        | None -> ());
       Some (String.concat "\n" !lines)

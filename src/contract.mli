@@ -37,15 +37,28 @@ val check_entry_json : check_entry -> Yojson.Safe.t
 val verification_has_failure : verification -> bool
 
 val verify_table : authority:string -> contract -> Arrow_table.t -> verification
+val verify_table_full :
+  authority:string ->
+  ?dep_tables:(string * Arrow_table.t) list ->
+  contract ->
+  Arrow_table.t ->
+  verification
 val verify_invariants :
   out_table:Arrow_table.t ->
   dep_tables:(string * Arrow_table.t) list ->
   contract ->
   check_entry list
 
+val default_max_artifact_bytes : int
+
 val detect_format : string -> (string, string) result
-val load_json_table : string -> (Arrow_table.t, string) result
-val load_artifact : ?format:string -> string -> (Arrow_table.t, string) result
+val load_json_table : ?max_bytes:int -> string -> (Arrow_table.t, string) result
+val load_artifact : ?format:string -> ?max_bytes:int -> string -> (Arrow_table.t, string) result
+val load_artifact_checked :
+  ?format:string ->
+  ?max_bytes:int ->
+  string ->
+  (Arrow_table.t, [ `Too_large of string | `Load_error of string ]) result
 
 val evidence_to_json :
   node:string ->
@@ -58,6 +71,7 @@ val evidence_to_json :
 
 val verify_contract_against_artifact :
   authority:string ->
+  ?max_bytes:int ->
   contract ->
   format:string ->
   artifact:string ->

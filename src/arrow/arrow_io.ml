@@ -255,6 +255,28 @@ let read_ipc (path : string) : (Arrow_table.t, string) result =
       Ok (Arrow_table.create_from_native ptr schema nrows)
   | None -> Error ("Arrow IPC read failed: " ^ path)
 
+(** Read an Arrow IPC stream file *)
+let read_ipc_stream (path : string) : (Arrow_table.t, string) result =
+  match Arrow_ffi.arrow_read_ipc_stream path with
+  | Some ptr ->
+      let nrows = Arrow_ffi.arrow_table_num_rows ptr in
+      let schema = Arrow_table.schema_from_native_ptr ptr in
+      Ok (Arrow_table.create_from_native ptr schema nrows)
+  | None -> Error ("Arrow IPC stream read failed: " ^ path)
+
+(** Write an Arrow table to an IPC stream file *)
+let write_ipc_stream (table : Arrow_table.t) (path : string) : (unit, string) result =
+  try
+    let table = Arrow_table.materialize table in
+    match table.native_handle with
+    | Some handle when not handle.freed ->
+        if Arrow_ffi.arrow_write_ipc_stream handle.ptr path then Ok ()
+        else Error ("Arrow IPC stream write failed: " ^ path)
+    | _ ->
+        Error "Arrow IPC stream write failed: could not materialize table to native Arrow format"
+  with Arrow_table.MaterializeError msg ->
+    Error ("Arrow IPC stream write failed: could not materialize table: " ^ msg)
+
 (** Read a Parquet file into an Arrow table. *)
 let read_parquet_local (path : string) : (Arrow_table.t, string) result =
   match Arrow_ffi.arrow_read_parquet path with

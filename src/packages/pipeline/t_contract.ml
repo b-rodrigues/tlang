@@ -30,7 +30,7 @@ open Ast
 --#
 --# @name contract
 --# @param columns :: List = [] Named `col(...)` specifications.
---# @param invariants :: List = [] Relational invariants (`row_count_preserved`, `keys_subset_of`).
+--# @param invariants :: List = [] Declarative invariants (`row_count_preserved`, `keys_subset_of`, `nrow_between`, `ncol_between`, `monotonic`).
 --# @param policy :: String = "strict" Enforcement policy: "strict", "soft", "warn", or "assume".
 --# @param name :: String = NA Optional contract name recorded in evidence.
 --# @return :: Contract The contract value.
@@ -69,6 +69,59 @@ open Ast
 --# @return :: ContractInvariant Declarative invariant entry inside `contract(...)`.
 --# @example
 --#   contract(invariants = [keys_subset_of(from = raw, col = "id")])
+--# @family pipeline
+--# @seealso contract, row_count_preserved
+--# @export
+*)
+
+(*
+--# Output row-count bound invariant
+--#
+--# Unary invariant for `contract(invariants = [...])` requiring the node output
+--# row count to fall within `[min, max]` (inclusive).
+--#
+--# @name nrow_between
+--# @param min :: Int = NA Optional minimum row count (inclusive).
+--# @param max :: Int = NA Optional maximum row count (inclusive).
+--# @return :: ContractInvariant Declarative invariant entry inside `contract(...)`.
+--# @example
+--#   contract(invariants = [nrow_between(min = 1, max = 1000)])
+--# @family pipeline
+--# @seealso contract, ncol_between
+--# @export
+*)
+
+(*
+--# Output column-count bound invariant
+--#
+--# Unary invariant for `contract(invariants = [...])` requiring the node output
+--# column count to fall within `[min, max]` (inclusive).
+--#
+--# @name ncol_between
+--# @param min :: Int = NA Optional minimum column count (inclusive).
+--# @param max :: Int = NA Optional maximum column count (inclusive).
+--# @return :: ContractInvariant Declarative invariant entry inside `contract(...)`.
+--# @example
+--#   contract(invariants = [ncol_between(min = 2, max = 20)])
+--# @family pipeline
+--# @seealso contract, nrow_between
+--# @export
+*)
+
+(*
+--# Monotonic column invariant
+--#
+--# Unary invariant for `contract(invariants = [...])` requiring non-NA values in
+--# `col` to be non-decreasing (`"asc"`) or non-increasing (`"desc"`). Parsed inside
+--# `contract(invariants = [...])` so it does not shadow a user function named
+--# `monotonic`. `NaN` values are reported as violations (once each).
+--#
+--# @name monotonic
+--# @param col :: String Column name to check.
+--# @param direction :: String = "asc" Ordering direction: `"asc"` or `"desc"`.
+--# @return :: ContractInvariant Declarative invariant entry inside `contract(...)`.
+--# @example
+--#   contract(invariants = [monotonic(col = "date", direction = "asc")])
 --# @family pipeline
 --# @seealso contract, row_count_preserved
 --# @export
@@ -273,7 +326,7 @@ let contract_check_fn args _env =
            Error.value_error
              (Printf.sprintf "Function `contract_check` could not materialize DataFrame: %s" msg)
        | Ok tbl ->
-           let v = Contract.verify_table ~authority:"t_verified" c tbl in
+           let v = Contract.verify_table_full ~authority:"t_verified" c tbl in
            let checks_val =
              VList (List.map (fun e -> (None, Serialization.yojson_to_value (Contract.check_entry_json e))) v.ver_checks)
            in

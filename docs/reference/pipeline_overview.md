@@ -21,7 +21,8 @@ Columns:
 - `status` — build status from the latest matching log, or NA 
 - `duration` — node build duration in seconds (Float), or NA 
 - `path` — Nix store path of the node output, or NA 
-- `error` — `code: message` for failed nodes, or NA
+- `error` — `code: message` for failed nodes, or NA 
+- `contract` — contract status ("pass", "fail", "unverified", "declared"), or NA
 
 ## Parameters
 

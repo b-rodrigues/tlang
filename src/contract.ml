@@ -85,6 +85,24 @@ let invariant_to_json = function
         ("from", opt_string_json from_node);
         ("col", `String col);
       ]
+  | InvNrowBetween { min_rows; max_rows } ->
+      `Assoc [
+        ("kind", `String "nrow_between");
+        ("min", match min_rows with Some n -> `Int n | None -> `Null);
+        ("max", match max_rows with Some n -> `Int n | None -> `Null);
+      ]
+  | InvNcolBetween { min_cols; max_cols } ->
+      `Assoc [
+        ("kind", `String "ncol_between");
+        ("min", match min_cols with Some n -> `Int n | None -> `Null);
+        ("max", match max_cols with Some n -> `Int n | None -> `Null);
+      ]
+  | InvMonotonic { col; direction } ->
+      `Assoc [
+        ("kind", `String "monotonic");
+        ("col", `String col);
+        ("direction", `String direction);
+      ]
 
 let to_json (c : contract) : Yojson.Safe.t =
   `Assoc [
@@ -151,12 +169,56 @@ let invariant_of_json (j : Yojson.Safe.t) : (contract_invariant, string) result 
         | Some (`String s) -> Some s
         | _ -> None
       in
+      let opt_int key =
+        match List.assoc_opt key pairs with
+        | Some (`Int i) -> Ok (Some i)
+        | Some `Null | None -> Ok None
+        | Some _ -> Error (Printf.sprintf "Invariant field `%s` must be an integer or null." key)
+      in
       (match kind with
        | "row_count_preserved" -> Ok (InvRowCountPreserved { from_node })
        | "keys_subset_of" ->
            (match List.assoc_opt "col" pairs with
             | Some (`String col) -> Ok (InvKeysSubsetOf { from_node; col })
             | _ -> Error "Invariant `keys_subset_of` is missing string field `col`.")
+       | "nrow_between" ->
+           (match opt_int "min", opt_int "max" with
+            | Error e, _ | _, Error e -> Error e
+            | Ok None, Ok None ->
+                Error "Invariant `nrow_between` requires at least one of `min` or `max`."
+            | Ok (Some lo), _ when lo < 0 ->
+                Error "Invariant `nrow_between` requires `min` >= 0."
+            | _, Ok (Some hi) when hi < 0 ->
+                Error "Invariant `nrow_between` requires `max` >= 0."
+            | Ok (Some lo), Ok (Some hi) when lo > hi ->
+                Error (Printf.sprintf "Invariant `nrow_between` has `min` (%d) > `max` (%d)." lo hi)
+            | Ok min_rows, Ok max_rows -> Ok (InvNrowBetween { min_rows; max_rows }))
+       | "ncol_between" ->
+           (match opt_int "min", opt_int "max" with
+            | Error e, _ | _, Error e -> Error e
+            | Ok None, Ok None ->
+                Error "Invariant `ncol_between` requires at least one of `min` or `max`."
+            | Ok (Some lo), _ when lo < 0 ->
+                Error "Invariant `ncol_between` requires `min` >= 0."
+            | _, Ok (Some hi) when hi < 0 ->
+                Error "Invariant `ncol_between` requires `max` >= 0."
+            | Ok (Some lo), Ok (Some hi) when lo > hi ->
+                Error (Printf.sprintf "Invariant `ncol_between` has `min` (%d) > `max` (%d)." lo hi)
+            | Ok min_cols, Ok max_cols -> Ok (InvNcolBetween { min_cols; max_cols }))
+       | "monotonic" ->
+           let dir =
+             match List.assoc_opt "direction" pairs with
+             | Some (`String s) -> Ok (String.lowercase_ascii s)
+             | None | Some `Null -> Ok "asc"
+             | Some _ -> Error "Invariant `monotonic` field `direction` must be \"asc\" or \"desc\"."
+           in
+           (match List.assoc_opt "col" pairs, dir with
+            | Some (`String col), Ok (("asc" | "desc") as direction) ->
+                Ok (InvMonotonic { col; direction })
+            | Some (`String _), Ok other ->
+                Error (Printf.sprintf "Invariant `monotonic` invalid direction `%s` (expected \"asc\" or \"desc\")." other)
+            | _, Error e -> Error e
+            | _ -> Error "Invariant `monotonic` is missing string field `col`.")
        | other ->
            Error (Printf.sprintf "Unknown contract invariant kind `%s`." other))
   | _ -> Error "Contract invariant entry must be a JSON object."
@@ -584,7 +646,157 @@ let verify_invariants ~(out_table : Arrow_table.t) ~(dep_tables : (string * Arro
                          { chk_name = "invariant:keys_subset_of"; chk_passed = false;
                            chk_message = Printf.sprintf "Column `%s` contains key `%s` not present upstream." col k;
                            chk_expected = None; chk_actual = Some k })))
+      | InvNrowBetween { min_rows; max_rows } ->
+          let n = out_table.Arrow_table.nrows in
+          let ok_min = match min_rows with Some lo -> n >= lo | None -> true in
+          let ok_max = match max_rows with Some hi -> n <= hi | None -> true in
+          let ok = ok_min && ok_max in
+          let expected_str =
+            match min_rows, max_rows with
+            | Some lo, Some hi -> Some (Printf.sprintf "[%d, %d]" lo hi)
+            | Some lo, None -> Some (Printf.sprintf ">= %d" lo)
+            | None, Some hi -> Some (Printf.sprintf "<= %d" hi)
+            | None, None -> None
+          in
+          let msg =
+            match min_rows, max_rows with
+            | Some lo, Some hi -> Printf.sprintf "Output has %d row(s); expected between %d and %d." n lo hi
+            | Some lo, None -> Printf.sprintf "Output has %d row(s); expected >= %d." n lo
+            | None, Some hi -> Printf.sprintf "Output has %d row(s); expected <= %d." n hi
+            | None, None -> Printf.sprintf "Output has %d row(s)." n
+          in
+          { chk_name = "invariant:nrow_between"; chk_passed = ok; chk_message = msg;
+            chk_expected = expected_str; chk_actual = Some (string_of_int n) }
+      | InvNcolBetween { min_cols; max_cols } ->
+          let n = List.length out_table.Arrow_table.schema in
+          let ok_min = match min_cols with Some lo -> n >= lo | None -> true in
+          let ok_max = match max_cols with Some hi -> n <= hi | None -> true in
+          let ok = ok_min && ok_max in
+          let expected_str =
+            match min_cols, max_cols with
+            | Some lo, Some hi -> Some (Printf.sprintf "[%d, %d]" lo hi)
+            | Some lo, None -> Some (Printf.sprintf ">= %d" lo)
+            | None, Some hi -> Some (Printf.sprintf "<= %d" hi)
+            | None, None -> None
+          in
+          let msg =
+            match min_cols, max_cols with
+            | Some lo, Some hi -> Printf.sprintf "Output has %d column(s); expected between %d and %d." n lo hi
+            | Some lo, None -> Printf.sprintf "Output has %d column(s); expected >= %d." n lo
+            | None, Some hi -> Printf.sprintf "Output has %d column(s); expected <= %d." n hi
+            | None, None -> Printf.sprintf "Output has %d column(s)." n
+          in
+          { chk_name = "invariant:ncol_between"; chk_passed = ok; chk_message = msg;
+            chk_expected = expected_str; chk_actual = Some (string_of_int n) }
+      | InvMonotonic { col; direction } ->
+          let asc = direction = "asc" in
+          (match find_column_data out_table col with
+           | None ->
+               { chk_name = "invariant:monotonic:" ^ col; chk_passed = false;
+                 chk_message = Printf.sprintf "Output column `%s` for monotonic check is missing." col;
+                 chk_expected = Some direction; chk_actual = None }
+           | Some data ->
+               let scalars = column_scalars data in
+               let prev = ref None in
+               let bad_count = ref 0 in
+               let bad_samples = ref [] in
+               let record_bad a b =
+                 incr bad_count;
+                 if List.length !bad_samples < 5 then
+                   bad_samples := (scalar_to_string a ^ " -> " ^ scalar_to_string b) :: !bad_samples
+               in
+               let in_order a b =
+                 match a, b with
+                 | SInt ia, SInt ib ->
+                     if asc then ia <= ib else ia >= ib
+                 | _ ->
+                     (match scalar_to_float a, scalar_to_float b with
+                      | Some fa, Some fb ->
+                          if Float.is_nan fa || Float.is_nan fb then false
+                          else if asc then fa <= fb else fa >= fb
+                      | _ ->
+                          (match a, b with
+                           | SString sa, SString sb ->
+                               let c = String.compare sa sb in
+                               if asc then c <= 0 else c >= 0
+                           | SBool ba, SBool bb ->
+                               let c = Bool.compare ba bb in
+                               if asc then c <= 0 else c >= 0
+                           | _ -> false))
+               in
+               (* NaN values are reported as violations and do not overwrite [prev]
+                  so a single NaN counts as one violation rather than two. *)
+               Array.iter (fun s ->
+                 if not (is_none s) then begin
+                   match s with
+                   | SFloat f when Float.is_nan f ->
+                       incr bad_count;
+                       if List.length !bad_samples < 5 then
+                         bad_samples := "NaN" :: !bad_samples
+                   | _ ->
+                       (match !prev with
+                        | None -> ()
+                        | Some p -> if not (in_order p s) then record_bad p s);
+                       prev := Some s
+                 end
+               ) scalars;
+               if !bad_count = 0 then
+                 { chk_name = "invariant:monotonic:" ^ col; chk_passed = true;
+                   chk_message = Printf.sprintf "Column `%s` is monotonic (%s)." col direction;
+                   chk_expected = Some direction; chk_actual = Some direction }
+               else
+                 let samples = String.concat ", " (List.rev !bad_samples) in
+                 { chk_name = "invariant:monotonic:" ^ col; chk_passed = false;
+                   chk_message = Printf.sprintf "Column `%s` violates monotonic (%s) at %d transition(s) (samples: %s)." col direction !bad_count samples;
+                   chk_expected = Some direction; chk_actual = Some (Printf.sprintf "%d violations: %s" !bad_count samples) })
     ) c.c_invariants
+
+let verify_table_full ~(authority : string) ?(dep_tables = []) (c : contract) (tbl : Arrow_table.t) : verification =
+  if c.c_policy = PolicyAssume then
+    { ver_status = "unverified"; ver_authority = "assumed"; ver_checks = [] }
+  else
+    let base = verify_table ~authority c tbl in
+    let unary_invs, rel_invs =
+      List.partition (function
+        | InvNrowBetween _ | InvNcolBetween _ | InvMonotonic _ -> true
+        | InvRowCountPreserved _ | InvKeysSubsetOf _ -> false) c.c_invariants
+    in
+    let unary_checks =
+      if unary_invs = [] then []
+      else verify_invariants ~out_table:tbl ~dep_tables { c with c_invariants = unary_invs }
+    in
+    let rel_checks, has_skipped_rel =
+      if rel_invs = [] then ([], false)
+      else if dep_tables <> [] then
+        (verify_invariants ~out_table:tbl ~dep_tables { c with c_invariants = rel_invs }, false)
+      else
+        let skipped =
+          List.map (function
+            | InvRowCountPreserved { from_node } ->
+                { chk_name = "invariant:row_count_preserved"; chk_passed = false;
+                  chk_message = "Skipped in local check: relational invariant requires upstream dependency artifact.";
+                  chk_expected = from_node; chk_actual = Some "skipped" }
+            | InvKeysSubsetOf { from_node; col } ->
+                { chk_name = "invariant:keys_subset_of"; chk_passed = false;
+                  chk_message = Printf.sprintf "Skipped in local check: relational invariant on `%s` requires upstream dependency artifact." col;
+                  chk_expected = from_node; chk_actual = Some "skipped" }
+            | InvNrowBetween _ | InvNcolBetween _ | InvMonotonic _ ->
+                { chk_name = "invariant:unknown"; chk_passed = true;
+                  chk_message = ""; chk_expected = None; chk_actual = None }) rel_invs
+        in
+        (skipped, true)
+    in
+    let non_skipped_failed =
+      List.exists (fun e -> not e.chk_passed) (base.ver_checks @ unary_checks)
+      || (not has_skipped_rel && List.exists (fun e -> not e.chk_passed) rel_checks)
+    in
+    let ver_status =
+      if non_skipped_failed then "fail"
+      else if has_skipped_rel then "unverified"
+      else "pass"
+    in
+    let ver_authority = if ver_status = "unverified" && base.ver_checks = [] && unary_checks = [] then "assumed" else authority in
+    { ver_status; ver_authority; ver_checks = base.ver_checks @ unary_checks @ rel_checks }
 
 (* ---------- Artifact loading ---------- *)
 
@@ -609,6 +821,19 @@ let is_likely_text s =
   in
   len > 0 && loop 0
 
+let default_max_artifact_bytes = 64 * 1024 * 1024
+
+let check_artifact_size ~max_bytes path =
+  try
+    let st = Unix.stat path in
+    if st.Unix.st_size > max_bytes then
+      Error (`Too_large (Printf.sprintf
+        "Artifact `%s` is %d byte(s), exceeding the contract verification size cap of %d byte(s). Set T_VERIFY_MAX_BYTES on the node or pass --max-bytes to raise the limit."
+        path st.Unix.st_size max_bytes))
+    else Ok ()
+  with Unix.Unix_error (err, _, _) ->
+    Error (`Load_error (Printf.sprintf "Cannot stat artifact `%s`: %s" path (Unix.error_message err)))
+
 let detect_format path : (string, string) result =
   match read_prefix path 512 with
   | None -> Error (Printf.sprintf "Cannot read artifact `%s`." path)
@@ -616,7 +841,7 @@ let detect_format path : (string, string) result =
   | Some p when String.starts_with ~prefix:"PAR1" p -> Ok "parquet"
   | Some p when String.length p >= 4
                 && p.[0] = '\xff' && p.[1] = '\xff' && p.[2] = '\xff' && p.[3] = '\xff' ->
-      Error "Artifact appears to be an Arrow IPC stream (not Arrow IPC file format). Use Arrow IPC file format (^ipc) for contract verification."
+      Ok "ipc_stream"
   | Some p when String.length p >= 2 && p.[0] = '\x1f' && p.[1] = '\x8b' ->
       Error "Artifact is gzip-compressed (for example an R RDS file), which is not supported for tabular contract verification. Use ^ipc, ^parquet, ^csv, or ^json."
   | Some p when String.starts_with ~prefix:"TLANG_SERIALIZED:" p ->
@@ -637,8 +862,11 @@ let detect_format path : (string, string) result =
            if is_likely_text p then Ok "csv"
            else Error "Cannot determine tabular format of artifact (use ^ipc, ^parquet, ^csv, or ^json).")
 
-let load_json_table path : (Arrow_table.t, string) result =
-  match Artifact_meta.read_small_file ~max_bytes:(16 * 1024 * 1024) path with
+let load_json_table ?(max_bytes = 16 * 1024 * 1024) path : (Arrow_table.t, string) result =
+  match check_artifact_size ~max_bytes path with
+  | Error (`Too_large msg) | Error (`Load_error msg) -> Error msg
+  | Ok () ->
+  match Artifact_meta.read_small_file ~max_bytes path with
   | None -> Error (Printf.sprintf "Cannot read JSON artifact `%s`." path)
   | Some raw ->
       (try
@@ -730,28 +958,38 @@ let load_json_table path : (Arrow_table.t, string) result =
        with Yojson.Json_error msg ->
          Error (Printf.sprintf "Invalid JSON artifact `%s`: %s" path msg))
 
-let load_artifact ?(format = "auto") path : (Arrow_table.t, string) result =
+let load_artifact_checked ?(format = "auto") ?(max_bytes = default_max_artifact_bytes) path :
+    (Arrow_table.t, [ `Too_large of string | `Load_error of string ]) result =
+  match check_artifact_size ~max_bytes path with
+  | Error _ as err -> err
+  | Ok () ->
   let fmt_res =
     if format = "auto" || format = "" then detect_format path
     else Ok (String.lowercase_ascii format)
   in
   match fmt_res with
-  | Error e -> Error e
+  | Error e -> Error (`Load_error e)
   | Ok fmt ->
       let res =
         match fmt with
         | "ipc" | "arrow" -> Arrow_io.read_ipc path
+        | "ipc_stream" | "arrow_stream" -> Arrow_io.read_ipc_stream path
         | "parquet" -> Arrow_io.read_parquet path
         | "csv" -> Arrow_io.read_csv path
-        | "json" -> load_json_table path
+        | "json" -> load_json_table ~max_bytes path
         | other -> Error (Printf.sprintf "Unsupported contract verification format `%s`." other)
       in
       match res with
-      | Error e -> Error e
+      | Error e -> Error (`Load_error e)
       | Ok tbl ->
           (try Ok (Arrow_table.materialize tbl)
            with Arrow_table.MaterializeError msg ->
-             Error (Printf.sprintf "Cannot materialize artifact `%s` for verification: %s" path msg))
+             Error (`Load_error (Printf.sprintf "Cannot materialize artifact `%s` for verification: %s" path msg)))
+
+let load_artifact ?(format = "auto") ?(max_bytes = default_max_artifact_bytes) path : (Arrow_table.t, string) result =
+  match load_artifact_checked ~format ~max_bytes path with
+  | Ok tbl -> Ok tbl
+  | Error (`Too_large msg) | Error (`Load_error msg) -> Error msg
 
 (* ---------- Evidence JSON ---------- *)
 
@@ -765,27 +1003,30 @@ let verification_json (v : verification) : Yojson.Safe.t =
 let evidence_to_json ~node ~(inputs : (string * contract * verification) list)
     ~out_contract ~(out_verification : verification option) ~(invariant_checks : check_entry list)
     ~policy : Yojson.Safe.t =
+  let ver_failed v = v.ver_status = "fail" in
+  let ver_unverified v = v.ver_status = "unverified" in
   let output_failed =
-    (match out_verification with Some v -> verification_has_failure v | None -> false)
+    (match out_verification with Some v -> ver_failed v | None -> false)
     || List.exists (fun e -> not e.chk_passed) invariant_checks
   in
   let input_failed =
-    List.exists (fun (_, _, v) -> verification_has_failure v) inputs
+    List.exists (fun (_, _, v) -> ver_failed v) inputs
+  in
+  let any_unverified =
+    (match out_verification with Some v -> ver_unverified v | None -> false)
+    || List.exists (fun (_, _, v) -> ver_unverified v) inputs
   in
   let failed = output_failed || input_failed in
+  let has_any_checks =
+    (match out_verification with Some v -> not (ver_unverified v) && v.ver_checks <> [] | None -> false)
+    || List.exists (fun (_, _, v) -> not (ver_unverified v) && v.ver_checks <> []) inputs
+    || invariant_checks <> []
+  in
   let status =
     if failed then "fail"
-    else if out_verification = None && inputs = [] && invariant_checks = [] then "unverified"
-    else if (match out_verification with Some v -> v.ver_checks = [] | None -> true)
-            && inputs = []
-            && invariant_checks = []
-    then "unverified"
-    else "pass"
-  in
-  let has_any_checks =
-    (match out_verification with Some v -> v.ver_checks <> [] | None -> false)
-    || List.exists (fun (_, _, v) -> v.ver_checks <> []) inputs
-    || invariant_checks <> []
+    else if any_unverified then "unverified"
+    else if has_any_checks then "pass"
+    else "unverified"
   in
   let authority =
     if not has_any_checks then "assumed"
@@ -808,13 +1049,21 @@ let evidence_to_json ~node ~(inputs : (string * contract * verification) list)
 
 (* ---------- Verification orchestration (shared by CLI and tests) ---------- *)
 
-let verify_contract_against_artifact ~(authority : string) (c : contract) ~format ~artifact :
+let verify_contract_against_artifact ~(authority : string) ?(max_bytes = default_max_artifact_bytes) (c : contract) ~format ~artifact :
     (verification * Arrow_table.t option, string) result =
   if c.c_policy = PolicyAssume then
     Ok ({ ver_status = "unverified"; ver_authority = "assumed"; ver_checks = [] }, None)
   else
-    match load_artifact ~format artifact with
-    | Error msg ->
+    match load_artifact_checked ~format ~max_bytes artifact with
+    | Error (`Too_large msg) ->
+        Ok ({ ver_status = "unverified"; ver_authority = "assumed";
+              ver_checks = [{
+                chk_name = "artifact_too_large"; chk_passed = false;
+                chk_message = msg;
+                chk_expected = Some (Printf.sprintf "<= %d bytes" max_bytes);
+                chk_actual = Some "exceeded size cap";
+              }] }, None)
+    | Error (`Load_error msg) ->
         Ok ({ ver_status = "fail"; ver_authority = authority;
               ver_checks = [{
                 chk_name = "artifact_load"; chk_passed = false;

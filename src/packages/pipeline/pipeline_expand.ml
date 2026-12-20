@@ -678,7 +678,8 @@ let expand_pipeline_internal (p : pipeline_result) (env : value Env.t) (to_scrip
                      | InvRowCountPreserved { from_node } ->
                          InvRowCountPreserved { from_node = Option.map rename from_node }
                      | InvKeysSubsetOf { from_node; col } ->
-                         InvKeysSubsetOf { from_node = Option.map rename from_node; col }) c.c_invariants }
+                         InvKeysSubsetOf { from_node = Option.map rename from_node; col }
+                     | (InvNrowBetween _ | InvNcolBetween _ | InvMonotonic _) as inv -> inv) c.c_invariants }
                in
                let branch_in_contracts =
                  List.filter_map (fun b ->

@@ -63,7 +63,7 @@ nrow(filter(df, \(row) row.depth == 0))|}
 
   test "pipeline_overview column names correct"
     {|p = pipeline { ov_a = 1 }; colnames(pipeline_overview(p))|}
-    {|["name", "runtime", "serializer", "deserializer", "noop", "deps", "depth", "command_type", "status", "duration", "path", "error"]|};
+    {|["name", "runtime", "serializer", "deserializer", "noop", "deps", "depth", "command_type", "status", "duration", "path", "error", "contract"]|};
 
   test "pipeline_overview depth matches pipeline_to_frame"
     {|p = pipeline { ov_a = 1; ov_b = ov_a + 1 }; identical(pipeline_overview(p) |> pull($depth), pipeline_to_frame(p) |> pull($depth))|}

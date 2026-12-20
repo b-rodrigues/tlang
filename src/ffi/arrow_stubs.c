@@ -4271,6 +4271,87 @@ CAMLprim value caml_arrow_read_ipc(value v_path) {
   CAMLreturn(v_result);
 }
 
+/* Read Arrow table from IPC stream */
+CAMLprim value caml_arrow_read_ipc_stream(value v_path) {
+  CAMLparam1(v_path);
+  CAMLlocal2(v_result, v_ptr);
+
+  const char *path = String_val(v_path);
+  GError *error = NULL;
+
+  GArrowMemoryMappedInputStream *input =
+    garrow_memory_mapped_input_stream_new(path, &error);
+  if (input == NULL) {
+    if (error) {
+      g_warning("arrow_read_ipc_stream(%s): %s", path, error->message);
+      g_error_free(error);
+    }
+    CAMLreturn(Val_none);
+  }
+
+  GArrowRecordBatchStreamReader *reader =
+    garrow_record_batch_stream_reader_new(GARROW_INPUT_STREAM(input), &error);
+  if (reader == NULL) {
+    g_object_unref(input);
+    if (error) {
+      g_warning("arrow_read_ipc_stream(%s): %s", path, error->message);
+      g_error_free(error);
+    }
+    CAMLreturn(Val_none);
+  }
+
+  GArrowTable *table =
+    garrow_record_batch_reader_read_all(GARROW_RECORD_BATCH_READER(reader), &error);
+  g_object_unref(reader);
+  g_object_unref(input);
+
+  if (table == NULL) {
+    if (error) {
+      g_warning("arrow_read_ipc_stream(%s): %s", path, error->message);
+      g_error_free(error);
+    }
+    CAMLreturn(Val_none);
+  }
+
+  v_ptr = caml_copy_nativeint((intnat)table);
+  v_result = caml_alloc(1, 0);  /* Some(...) */
+  Store_field(v_result, 0, v_ptr);
+  CAMLreturn(v_result);
+}
+
+/* Write Arrow table to IPC stream */
+CAMLprim value caml_arrow_write_ipc_stream(value v_ptr, value v_path) {
+  CAMLparam2(v_ptr, v_path);
+  GArrowTable *table = (GArrowTable *)Nativeint_val(v_ptr);
+  const char *path = String_val(v_path);
+  GError *error = NULL;
+
+  GArrowFileOutputStream *output =
+    garrow_file_output_stream_new(path, FALSE, &error);
+  if (output == NULL) {
+    if (error) g_error_free(error);
+    CAMLreturn(Val_bool(FALSE));
+  }
+
+  GArrowSchema *schema = garrow_table_get_schema(table);
+  GArrowRecordBatchStreamWriter *writer =
+    garrow_record_batch_stream_writer_new(GARROW_OUTPUT_STREAM(output), schema, &error);
+  g_object_unref(schema);
+  if (writer == NULL) {
+    g_object_unref(output);
+    if (error) g_error_free(error);
+    CAMLreturn(Val_bool(FALSE));
+  }
+
+  gboolean ok = garrow_record_batch_writer_write_table(GARROW_RECORD_BATCH_WRITER(writer), table, &error);
+  garrow_record_batch_writer_close(GARROW_RECORD_BATCH_WRITER(writer), NULL);
+  g_object_unref(writer);
+  g_object_unref(output);
+
+  if (!ok && error) g_error_free(error);
+  CAMLreturn(Val_bool(ok));
+}
+
 /* Write Arrow table to IPC file */
 CAMLprim value caml_arrow_write_ipc(value v_ptr, value v_path) {
   CAMLparam2(v_ptr, v_path);

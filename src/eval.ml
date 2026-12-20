@@ -1311,9 +1311,72 @@ and eval_expr (env_ref : environment ref) (expr : Ast.expr) : value =
                          | Error e, _ -> Error e
                          | _, Error e -> Error e
                          | Ok from_node, Ok col -> Ok (InvKeysSubsetOf { from_node; col }))
+                    | "nrow_between" | "ncol_between" ->
+                        let int_opt key pos_idx =
+                          let expr_opt = match named key with Some x -> Some x | None -> List.nth_opt positional pos_idx in
+                          match expr_opt with
+                          | None -> Ok None
+                          | Some e ->
+                              (match eval_expr env_ref e with
+                               | VInt i -> Ok (Some i)
+                               | VFloat f when Float.is_finite f && Float.is_integer f -> Ok (Some (int_of_float f))
+                               | VNA _ -> Ok None
+                               | other -> Error (Error.type_error (Printf.sprintf "Invariant `%s` expects `%s` to be an Int (or integral Float) or NA, got %s." kind key (Ast.Utils.type_name other))))
+                        in
+                        (match int_opt "min" 0, int_opt "max" 1 with
+                         | Error e, _ | _, Error e -> Error e
+                         | Ok None, Ok None ->
+                             Error (Error.value_error (Printf.sprintf "Invariant `%s` requires at least one of `min` or `max`." kind))
+                         | Ok (Some lo), _ when lo < 0 ->
+                             Error (Error.value_error (Printf.sprintf "Invariant `%s` requires `min` >= 0." kind))
+                         | _, Ok (Some hi) when hi < 0 ->
+                             Error (Error.value_error (Printf.sprintf "Invariant `%s` requires `max` >= 0." kind))
+                         | Ok (Some lo), Ok (Some hi) when lo > hi ->
+                             Error (Error.value_error (Printf.sprintf "Invariant `%s` has `min` (%d) > `max` (%d)." kind lo hi))
+                         | Ok lo, Ok hi ->
+                             if kind = "nrow_between" then
+                               Ok (InvNrowBetween { min_rows = lo; max_rows = hi })
+                             else
+                               Ok (InvNcolBetween { min_cols = lo; max_cols = hi }))
+                    | "monotonic" ->
+                        let col_expr = match named "col" with Some x -> Some x | None -> List.nth_opt positional 0 in
+                        let dir_expr = match named "direction" with Some x -> Some x | None -> List.nth_opt positional 1 in
+                        let col_res =
+                          match col_expr with
+                          | None -> Error (Error.type_error "Invariant `monotonic` requires a `col` argument.")
+                          | Some ce ->
+                              (match ce.node with
+                               | Value (VString s) | Value (VSymbol s) -> Ok s
+                               | _ ->
+                                   (match eval_expr env_ref ce with
+                                    | VString s | VSymbol s -> Ok s
+                                    | other -> Error (Error.type_error (Printf.sprintf "Invariant `monotonic` expects `col` to be a string, got %s." (Ast.Utils.type_name other)))))
+                        in
+                        let dir_res =
+                          match dir_expr with
+                          | None -> Ok "asc"
+                          | Some de ->
+                              let raw =
+                                match de.node with
+                                | Value (VString s) | Value (VSymbol s) -> Ok s
+                                | _ ->
+                                    (match eval_expr env_ref de with
+                                     | VString s | VSymbol s -> Ok s
+                                     | other -> Error (Error.type_error (Printf.sprintf "Invariant `monotonic` expects `direction` to be \"asc\" or \"desc\", got %s." (Ast.Utils.type_name other))))
+                              in
+                              (match raw with
+                               | Error e -> Error e
+                               | Ok s ->
+                                   let d = String.lowercase_ascii s in
+                                   if d = "asc" || d = "desc" then Ok d
+                                   else Error (Error.value_error (Printf.sprintf "Invariant `monotonic` invalid direction `%s`. Valid values: \"asc\", \"desc\"." s)))
+                        in
+                        (match col_res, dir_res with
+                         | Error e, _ | _, Error e -> Error e
+                         | Ok col, Ok direction -> Ok (InvMonotonic { col; direction }))
                     | other ->
                         Error (Error.value_error
-                          (Printf.sprintf "Unknown contract invariant `%s`. Valid invariants: row_count_preserved, keys_subset_of." other)))
+                          (Printf.sprintf "Unknown contract invariant `%s`. Valid invariants: row_count_preserved, keys_subset_of, nrow_between, ncol_between, monotonic." other)))
                | _ -> Error (Error.type_error "Function `contract` expects `invariants` entries to be invariant calls such as row_count_preserved(...).")
              in
              match List.assoc_opt (Some "invariants") args with

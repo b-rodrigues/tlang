@@ -563,8 +563,12 @@ let run_tests pass_count fail_count failures _eval_string eval_string_env test t
     p
   in
   let stream_path = write_tmp2 "data.arrows" "\xff\xff\xff\xff\x10\x00\x00\x00" in
-  check "detect_format rejects Arrow IPC stream format"
-    (match Contract.detect_format stream_path with Error msg -> has_sub msg "stream" | Ok _ -> false);
+  check "detect_format recognizes Arrow IPC stream format"
+    (Contract.detect_format stream_path = Ok "ipc_stream");
+  check "load_artifact dispatches Arrow IPC stream to read_ipc_stream"
+    (match Contract.load_artifact stream_path with
+     | Error msg -> has_sub msg "Arrow IPC stream read failed"
+     | Ok _ -> false);
   let single_row_json = write_tmp2 "one.json" {|{"tags":["a","b"]}|} in
   check "load_json_table keeps single-row list field as 1 row"
     (match Contract.load_json_table single_row_json with
@@ -893,7 +897,238 @@ let run_tests pass_count fail_count failures _eval_string eval_string_env test t
            let ev_tobj = Filename.concat cli_dir "ev_tobj.json" in
            let rc11 = run_verify repl ["--node"; "t"; "--phase"; "post"; "--out-contract"; types_c; "--artifact"; tobj_path; "-o"; ev_tobj] in
            check "t verify CLI: TLANG_SERIALIZED rejected explicitly"
-             (rc11 = 1 && has_sub (String.lowercase_ascii (read_all ev_tobj)) "default binary")));
+             (rc11 = 1 && has_sub (String.lowercase_ascii (read_all ev_tobj)) "default binary");
+
+           let big_csv = write_cli "big.csv" "id,grp\n1,low\n2,high\n3,low\n" in
+           let ev_big = Filename.concat cli_dir "ev_big.json" in
+           let rc12 = run_verify repl ["--node"; "t"; "--phase"; "post"; "--out-contract"; out_ok; "--artifact"; big_csv; "--max-bytes"; "8"; "-o"; ev_big] in
+           let big_txt = read_all ev_big in
+           check "t verify CLI: --max-bytes reports unverified artifact_too_large and exits 0"
+             (rc12 = 0
+              && has_sub big_txt "\"status\": \"unverified\""
+              && has_sub big_txt "artifact_too_large"
+              && has_sub big_txt "size cap");
+
+           let inv_dep_c = write_cli "inv_dep.json"
+             {|{"schema_version":"1.0","name":null,"policy":"strict","columns":[],"invariants":[{"kind":"row_count_preserved","from":"raw"}]}|} in
+           let small_out = write_cli "small.csv" "id,grp\n1,low\n" in
+           let big_dep = write_cli "big_dep.csv" "id,grp\n1,low\n2,high\n3,low\n" in
+           let ev_dep_big = Filename.concat cli_dir "ev_dep_big.json" in
+           let rc12b = run_verify repl ["--node"; "t"; "--phase"; "post"; "--out-contract"; inv_dep_c; "--artifact"; small_out; "--dep"; "raw=" ^ big_dep; "--max-bytes"; "18"; "-o"; ev_dep_big] in
+           let dep_big_txt = read_all ev_dep_big in
+           check "t verify CLI: oversized dep surfaces size cap error in invariant check"
+             (rc12b = 1
+              && has_sub dep_big_txt "size cap"
+              && not (has_sub dep_big_txt "no upstream dep artifact"));
+
+           let rc13 = run_verify repl ["--max-bytes"; "0"] in
+           check "t verify CLI: --max-bytes 0 exits 1" (rc13 = 1);
+
+           let big_json = write_cli "big.json" {|[{"a":1,"b":2},{"a":3,"b":4}]|} in
+           check "load_json_table reports size cap message instead of generic read failure"
+             (match Contract.load_json_table ~max_bytes:8 big_json with
+              | Error msg -> has_sub msg "size cap"
+              | Ok _ -> false);
+
+           let inv_csv = write_cli "inv.csv" "t,val\n1,10\n2,20\n3,15\n" in
+           let inv_ok_c = write_cli "inv_ok.json"
+             {|{"schema_version":"1.0","name":null,"policy":"strict","columns":[],"invariants":[{"kind":"nrow_between","min":2,"max":5},{"kind":"ncol_between","min":2,"max":2},{"kind":"monotonic","col":"t","direction":"asc"}]}|} in
+           let ev_inv_ok = Filename.concat cli_dir "ev_inv_ok.json" in
+           let rc14 = run_verify repl ["--node"; "t"; "--phase"; "post"; "--out-contract"; inv_ok_c; "--artifact"; inv_csv; "-o"; ev_inv_ok] in
+           check "t verify CLI: nrow_between, ncol_between, monotonic asc pass"
+             (rc14 = 0 && has_sub (read_all ev_inv_ok) "\"status\": \"pass\"");
+
+           let inv_bad_c = write_cli "inv_bad.json"
+             {|{"schema_version":"1.0","name":null,"policy":"strict","columns":[],"invariants":[{"kind":"nrow_between","min":10,"max":20},{"kind":"ncol_between","min":5,"max":null},{"kind":"monotonic","col":"val","direction":"asc"}]}|} in
+           let ev_inv_bad = Filename.concat cli_dir "ev_inv_bad.json" in
+           let rc15 = run_verify repl ["--node"; "t"; "--phase"; "post"; "--out-contract"; inv_bad_c; "--artifact"; inv_csv; "-o"; ev_inv_bad] in
+           let bad_txt = read_all ev_inv_bad in
+           check "t verify CLI: nrow_between, ncol_between, monotonic failures reported"
+             (rc15 = 1
+              && has_sub bad_txt "invariant:nrow_between"
+              && has_sub bad_txt "invariant:ncol_between"
+              && has_sub bad_txt "invariant:monotonic:val"
+              && has_sub bad_txt "20 -> 15")));
+
+  (* ---- New unary invariants: JSON round-trip, DESC, NA skipping, invalid dir, REPL ---- *)
+  let inv_c : contract = {
+    c_name = Some "shape_and_order";
+    c_columns = [];
+    c_policy = PolicyStrict;
+    c_invariants = [
+      InvNrowBetween { min_rows = Some 1; max_rows = Some 10 };
+      InvNcolBetween { min_cols = Some 2; max_cols = Some 4 };
+      InvMonotonic { col = "x"; direction = "desc" };
+    ];
+  } in
+  check "new invariants JSON round-trip"
+    (match Contract.of_string (Contract.to_string inv_c) with
+     | Ok c2 -> c2.c_invariants = inv_c.c_invariants
+     | Error _ -> false);
+  check "monotonic invalid direction rejected in JSON"
+    (match Contract.of_string {|{"schema_version":"1.0","policy":"strict","columns":[],"invariants":[{"kind":"monotonic","col":"x","direction":"sideways"}]}|} with
+     | Error msg -> has_sub msg "direction"
+     | Ok _ -> false);
+  let tbl_desc = Arrow_table.create [
+    ("x", Arrow_table.FloatColumn [| Some 5.0; None; Some 3.0; Some 3.0; Some 1.0 |]);
+    ("y", Arrow_table.IntColumn [| Some 1; Some 2; Some 3; Some 4; Some 5 |]);
+  ] 5 in
+  let desc_checks = Contract.verify_invariants ~out_table:tbl_desc ~dep_tables:[] inv_c in
+  check "monotonic desc skips NA and allows ties"
+    (List.for_all (fun (e : Contract.check_entry) -> e.chk_passed) desc_checks);
+  let repl_inv_res =
+    Ast.Utils.value_to_string
+      (eval_v {|df = to_dataframe([x: [1, 2, 3], y: [3, 2, 1]]); c = contract(invariants = [nrow_between(min = 2, max = 5), ncol_between(min = 2, max = 2), monotonic(col = "x", direction = "asc"), monotonic(col = "y", direction = "desc")]); contract_check(df, c)|})
+  in
+  check "contract_check evaluates unary invariants in REPL"
+    (has_sub repl_inv_res "\"pass\"" && has_sub repl_inv_res "invariant:monotonic:x");
+
+  (* ---- LSP evidence hover formatting & pipeline_overview contract column ---- *)
+  let ev_pass_json = Yojson.Safe.from_string
+    {|{"schema_version":"1.0","node":"clean","policy":"strict","status":"pass","authority":"t_verified","inputs":[],"output":{"contract":null,"verification":{"status":"pass","authority":"t_verified","checks":[{"name":"c1","passed":true,"message":"ok","expected":null,"actual":null}]}},"invariants":[{"name":"inv1","passed":true,"message":"ok","expected":null,"actual":null}]}|}
+  in
+  let hover_pass = String.concat "\n" (Lsp_support.format_evidence_lines ev_pass_json) in
+  check "LSP format_evidence_lines renders passing summary"
+    (has_sub hover_pass "**Contract**: `pass`"
+     && has_sub hover_pass "`t_verified`"
+     && has_sub hover_pass "2/2 checks passed");
+  let ev_fail_json = Yojson.Safe.from_string
+    {|{"schema_version":"1.0","node":"clean","policy":"warn","status":"fail","authority":"t_verified","inputs":[],"output":{"contract":null,"verification":{"status":"fail","authority":"t_verified","checks":[{"name":"c1","passed":false,"message":"Column `age` has 2 NA(s)","expected":null,"actual":null}]}},"invariants":[]}|}
+  in
+  let hover_fail = String.concat "\n" (Lsp_support.format_evidence_lines ev_fail_json) in
+  check "LSP format_evidence_lines renders failure detail and escapes backticks"
+    (has_sub hover_fail "**Contract**: `fail`"
+     && has_sub hover_fail "**Contract Failure**:"
+     && has_sub hover_fail "Column 'age' has 2 NA(s)");
+  let ev_unv_json = Yojson.Safe.from_string
+    {|{"schema_version":"1.0","node":"big","policy":"strict","status":"unverified","authority":"assumed","inputs":[],"output":{"contract":null,"verification":{"status":"unverified","authority":"assumed","checks":[{"name":"artifact_too_large","passed":false,"message":"Artifact exceeded size cap","expected":"<= 64 bytes","actual":"exceeded size cap"}]}},"invariants":[]}|}
+  in
+  let hover_unv = String.concat "\n" (Lsp_support.format_evidence_lines ev_unv_json) in
+  check "LSP format_evidence_lines renders unverified size-cap as Contract Note"
+    (has_sub hover_unv "**Contract**: `unverified`"
+     && has_sub hover_unv "**Contract Note**:"
+     && not (has_sub hover_unv "**Contract Failure**:"));
+
+  (* ---- High/medium review regressions: int64 precision, NaN, types, bounds, schema, IPC stream ---- *)
+  let tbl_i64 = Arrow_table.create [
+    ("ts", Arrow_table.IntColumn [| Some 9007199254740993; Some 9007199254740992 |]);
+  ] 2 in
+  let c_i64 : contract = {
+    c_name = None; c_columns = []; c_policy = PolicyStrict;
+    c_invariants = [ InvMonotonic { col = "ts"; direction = "asc" } ];
+  } in
+  let v_i64 = Contract.verify_table_full ~authority:"t_verified" c_i64 tbl_i64 in
+  check "monotonic compares int64 without float64 precision loss"
+    (v_i64.ver_status = "fail"
+     && List.exists (fun (e : Contract.check_entry) -> has_sub e.chk_message "9007199254740993 -> 9007199254740992") v_i64.ver_checks);
+
+  let tbl_nan = Arrow_table.create [
+    ("x", Arrow_table.FloatColumn [| Some 1.0; Some Float.nan; Some 2.0 |]);
+  ] 3 in
+  let c_nan : contract = {
+    c_name = None; c_columns = []; c_policy = PolicyStrict;
+    c_invariants = [ InvMonotonic { col = "x"; direction = "asc" } ];
+  } in
+  let v_nan = Contract.verify_table_full ~authority:"t_verified" c_nan tbl_nan in
+  check "monotonic counts a single NaN as one violation (not two)"
+    (v_nan.ver_status = "fail"
+     && List.exists (fun (e : Contract.check_entry) -> has_sub e.chk_message "1 transition(s)" && has_sub e.chk_message "NaN") v_nan.ver_checks);
+
+  let tbl_types_m = Arrow_table.create [
+    ("s", Arrow_table.StringColumn [| Some "a"; Some "b"; Some "b" |]);
+    ("b", Arrow_table.BoolColumn [| Some false; Some false; Some true |]);
+    ("d", Arrow_table.DateColumn [| Some 19000; Some 19001; Some 19002 |]);
+  ] 3 in
+  let c_types_m : contract = {
+    c_name = None; c_columns = []; c_policy = PolicyStrict;
+    c_invariants = [
+      InvMonotonic { col = "s"; direction = "asc" };
+      InvMonotonic { col = "b"; direction = "asc" };
+      InvMonotonic { col = "d"; direction = "asc" };
+    ];
+  } in
+  let v_types_m = Contract.verify_table_full ~authority:"t_verified" c_types_m tbl_types_m in
+  check "monotonic supports strings, bools, and dates"
+    (v_types_m.ver_status = "pass");
+
+  check "nrow_between rejects min > max in JSON"
+    (match Contract.of_string {|{"schema_version":"1.0","policy":"strict","columns":[],"invariants":[{"kind":"nrow_between","min":10,"max":5}]}|} with
+     | Error msg -> has_sub msg ">"
+     | Ok _ -> false);
+  check "nrow_between rejects negative bound in JSON"
+    (match Contract.of_string {|{"schema_version":"1.0","policy":"strict","columns":[],"invariants":[{"kind":"nrow_between","min":-1,"max":5}]}|} with
+     | Error msg -> has_sub msg ">= 0"
+     | Ok _ -> false);
+  check "nrow_between rejects both bounds null in JSON"
+    (match Contract.of_string {|{"schema_version":"1.0","policy":"strict","columns":[],"invariants":[{"kind":"nrow_between","min":null,"max":null}]}|} with
+     | Error msg -> has_sub msg "at least one"
+     | Ok _ -> false);
+  let eval_float_bound =
+    Ast.Utils.value_to_string (eval_v {|contract(invariants = [nrow_between(min = 1, max = 1e6)]) |> contract_to_json|})
+  in
+  check "nrow_between accepts integral float 1e6 in eval"
+    (has_sub eval_float_bound "1000000");
+
+  let rel_skip_res =
+    Ast.Utils.value_to_string
+      (eval_v {|df = to_dataframe([x: [1, 2]]); contract_check(df, contract(invariants = [row_count_preserved(from = raw)]))|})
+  in
+  check "contract_check marks skipped relational invariant as unverified"
+    (has_sub rel_skip_res "\"unverified\"" && has_sub rel_skip_res "skipped");
+
+  let c_mono_typo : contract = {
+    c_name = None;
+    c_columns = [{ cc_name = "date"; cc_type = "date"; cc_na_allowed = false; cc_min = None; cc_max = None; cc_in_set = None; cc_unique = false }];
+    c_policy = PolicyStrict;
+    c_invariants = [ InvMonotonic { col = "dte"; direction = "asc" } ];
+  } in
+  let p_mono_typo = make_test_pipeline
+    [("a", raw_node_expr)] [("a", [])] [("a", "R")] [("a", [])] [("a", Some c_mono_typo)]
+  in
+  let diags_mono_typo = Schema_check.check_pipeline_schemas ~file:"test.t" p_mono_typo in
+  check "schema_check flags monotonic column typo against out_contract"
+    (List.exists (fun (d : Diagnostics.diagnostic) ->
+       d.diag_error_class = Diagnostics.Contract_mismatch && has_sub d.diag_message "dte") diags_mono_typo);
+
+  let stream_tmp = Filename.temp_file "t_ipc_stream" ".arrows" in
+  let stream_tbl = Arrow_table.create [
+    ("id", Arrow_table.IntColumn [| Some 1; Some 2; Some 3 |]);
+    ("val", Arrow_table.FloatColumn [| Some 1.0; Some 2.5; Some 3.0 |]);
+  ] 3 in
+  (match Arrow_io.write_ipc_stream stream_tbl stream_tmp with
+   | Error msg -> check ("Arrow IPC stream round-trip write failed: " ^ msg) false
+   | Ok () ->
+       let fmt_ok = Contract.detect_format stream_tmp = Ok "ipc_stream" in
+       let c_stream : contract = {
+         c_name = None;
+         c_columns = [
+           { cc_name = "id"; cc_type = "int"; cc_na_allowed = false; cc_min = Some 1.0; cc_max = None; cc_in_set = None; cc_unique = true };
+           { cc_name = "val"; cc_type = "double"; cc_na_allowed = false; cc_min = None; cc_max = None; cc_in_set = None; cc_unique = false };
+         ];
+         c_policy = PolicyStrict;
+         c_invariants = [ InvMonotonic { col = "id"; direction = "asc" } ];
+       } in
+       let verify_ok =
+         match Contract.verify_contract_against_artifact ~authority:"t_verified" c_stream ~format:"auto" ~artifact:stream_tmp with
+         | Ok (v, Some tbl) ->
+             let vf = Contract.verify_table_full ~authority:"t_verified" c_stream tbl in
+             v.ver_status = "pass" && vf.ver_status = "pass" && tbl.Arrow_table.nrows = 3
+         | _ -> false
+       in
+       check "real Arrow IPC stream round-trip detects, reads, and verifies" (fmt_ok && verify_ok));
+  (try Sys.remove stream_tmp with _ -> ());
+  let ov_res =
+    Ast.Utils.value_to_string
+      (eval_v {|p = pipeline { a = node(command = 1, out_contract = contract(columns = [x: col("int")])); b = node(command = 2) }; pipeline_overview(p) |> pull($contract)|})
+  in
+  check "pipeline_overview contract column reports declared and NA"
+    (has_sub ov_res "declared" && has_sub ov_res "NA");
+  let ov_md_res =
+    Ast.Utils.value_to_string
+      (eval_v {|p = pipeline { a = node(command = 1, out_contract = contract(columns = [x: col("int")])); b = node(command = 2) }; pipeline_overview_markdown(p)|})
+  in
+  check "pipeline_overview_markdown includes contract column"
+    (has_sub ov_md_res "| contract |" && has_sub ov_md_res "| declared |");
 
   (* Test helpers supplied by test_runner are intentionally exercised through env. *)
   let _ = eval_string_env in

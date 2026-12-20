@@ -222,7 +222,8 @@ let register env =
                       | InvRowCountPreserved { from_node } ->
                           InvRowCountPreserved { from_node = Option.map replace_dep from_node }
                       | InvKeysSubsetOf { from_node; col } ->
-                          InvKeysSubsetOf { from_node = Option.map replace_dep from_node; col }) c.c_invariants }
+                          InvKeysSubsetOf { from_node = Option.map replace_dep from_node; col }
+                      | (InvNrowBetween _ | InvNcolBetween _ | InvMonotonic _) as inv -> inv) c.c_invariants }
                 in
                 let new_in_contracts = List.map (fun (k, cs) ->
                   if k = name then

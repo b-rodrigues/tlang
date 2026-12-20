@@ -909,12 +909,14 @@ let check_pipeline_schemas ?(hydrate_foreign=false) ~(file : string) (p : pipeli
       ) in_contracts
     end
   ) p.p_in_contracts;
-  (* Also validate that contract invariants name direct dependencies of the node. *)
+  (* Also validate that contract invariants name direct dependencies of the node
+     and that monotonic(col = ...) names a column present in the declared contract. *)
   List.iter (fun (name, contract_opt) ->
     match contract_opt with
     | None -> ()
     | Some c ->
         let deps = dep_of name in
+        let declared_cols = List.map (fun (cc : column_contract) -> cc.cc_name) c.c_columns in
         List.iter (function
           | InvRowCountPreserved { from_node = Some src }
           | InvKeysSubsetOf { from_node = Some src; _ } ->
@@ -924,6 +926,10 @@ let check_pipeline_schemas ?(hydrate_foreign=false) ~(file : string) (p : pipeli
               else if not (List.mem src deps) then
                 add_contract_diag name
                   (Printf.sprintf "Contract invariant on node `%s` references `%s`, which is not a direct dependency of `%s`." name src name)
+          | InvMonotonic { col; _ } when declared_cols <> [] && not (List.mem col declared_cols) ->
+              add_contract_diag name
+                (Printf.sprintf "Contract invariant `monotonic` on node `%s` references column `%s`, which is not declared in `out_contract` columns [%s]."
+                   name col (String.concat ", " declared_cols))
           | _ -> ()) c.c_invariants
   ) p.p_out_contracts;
   !contract_diags @ !diagnostics

@@ -533,8 +533,18 @@ let emit_node (name, expr) deps all_pipeline_node_names import_lines runtime ser
           | InvRowCountPreserved { from_node = None }
           | InvKeysSubsetOf { from_node = None; _ } ->
               List.fold_left (fun a d -> if List.mem d a then a else a @ [d]) acc deps
+          | InvNrowBetween _ | InvNcolBetween _ | InvMonotonic _ -> acc
         ) [] c.c_invariants
   in
+  let verify_max_bytes_attr =
+    match List.assoc_opt "T_VERIFY_MAX_BYTES" env_vars with
+    | Some v ->
+        (match env_value_to_string v with
+         | Some s -> Printf.sprintf "    T_VERIFY_MAX_BYTES = %s;\n" (nix_double_quote s)
+         | None -> "")
+    | None -> ""
+  in
+  let verify_max_bytes_arg = "${T_VERIFY_MAX_BYTES:+--max-bytes \"$T_VERIFY_MAX_BYTES\"}" in
   let pre_contract_drv =
     if not has_pre_drv then ""
     else
@@ -553,13 +563,13 @@ let emit_node (name, expr) deps all_pipeline_node_names import_lines runtime ser
         @ List.concat_map (fun (dep, _) ->
             [ "--in-contract"; shell_single_quote (dep ^ "=" ^ contract_file_name "in" dep) ]
             @ dep_arg dep) resolved_in_contracts
-        @ [ "--output"; "\"$out/evidence.json\"" ]
+        @ [ verify_max_bytes_arg; "--output"; "\"$out/evidence.json\"" ]
       in
       Printf.sprintf {|
   %s = stdenv.mkDerivation {
     name = "%s";
     buildInputs = [ tBin %s ];
-    buildCommand = ''
+%s    buildCommand = ''
       mkdir -p "$out"
 %s%s
       t verify %s || { rc=$?; if [ -f "$out/evidence.json" ]; then cat "$out/evidence.json" >&2; fi; exit $rc; }
@@ -567,6 +577,7 @@ let emit_node (name, expr) deps all_pipeline_node_names import_lines runtime ser
     '';
   };
 |} pre_drv_name pre_drv_name (String.concat " " in_deps)
+        verify_max_bytes_attr
         (dep_export_lines in_deps)
         (String.concat "\n" writes ^ "\n")
         (String.concat " " args)
@@ -600,7 +611,7 @@ let emit_node (name, expr) deps all_pipeline_node_names import_lines runtime ser
                 "--phase"; "post"; "--out-contract"; "_contract_out.json"; "--artifact"; "\"$out/artifact\"" ]
               @ pre_ev_args
               @ List.concat_map dep_arg post_deps
-              @ [ "--output"; "\"$out/evidence.json\"" ]
+              @ [ verify_max_bytes_arg; "--output"; "\"$out/evidence.json\"" ]
             in
             String.concat "\n" [
               heredoc_write "_contract.json" contract_bundle_json;
@@ -613,14 +624,14 @@ let emit_node (name, expr) deps all_pipeline_node_names import_lines runtime ser
   %s = stdenv.mkDerivation {
     name = "%s";
     buildInputs = [ %s ];
-    buildCommand = ''
+%s    buildCommand = ''
       mkdir -p "$out"
       cp -r ${%s}/* "$out/"
       chmod -R u+w "$out"
 %s%s
     '';
   };
-|} name name (String.concat " " build_inputs) raw_drv_name (dep_export_lines post_deps) body
+|} name name (String.concat " " build_inputs) verify_max_bytes_attr raw_drv_name (dep_export_lines post_deps) body
   in
   let raw_pre_guard =
     if not has_pre_drv then ""

@@ -81,7 +81,14 @@ contract(columns = [], invariants = [], policy = "strict", name = NA)
 
 `contract(...)` takes named arguments only. It returns a `Contract` value.
 
-Contract invariants can use `row_count_preserved(from = node)` or `keys_subset_of(from = node, col = "id")`. The `from` argument names a node in the same pipeline. It does not need to be a variable in the current T scope.
+Contract invariants can use `row_count_preserved(from = node)`, `keys_subset_of(from = node, col = "id")`, `nrow_between(min = 1, max = 1000)`, `ncol_between(min = 2, max = 20)`, or `monotonic(col = "date", direction = "asc")`. For relational invariants (`row_count_preserved`, `keys_subset_of`), `from` names a direct dependency node in the same pipeline. `nrow_between` and `ncol_between` require at least one non-negative bound with `min <= max` (accepting integers or integral floats such as `1e6`). `monotonic` compares integers without float64 precision loss, skips `NA`, and reports each `NaN` as a single violation.
+
+### Verification Limits, Formats, and Tooling
+
+- **Size cap (`64 MiB` default):** `t verify` checks artifact size on disk before loading across IPC, IPC stream, Parquet, CSV, and JSON. Override it with `env = [T_VERIFY_MAX_BYTES: "268435456"]` on a node or `--max-bytes N` on the CLI. When an artifact exceeds the cap, verification records `status = "unverified"` with check `artifact_too_large` and prints a note to stderr instead of failing the contract.
+- **Arrow IPC stream format:** Both Arrow IPC file format (`ARROW1`) and Arrow IPC stream format are supported natively when format detection is `"auto"`.
+- **REPL checks (`contract_check`):** Uses `Contract.verify_table_full`, checking columns and unary invariants. If the contract also includes relational invariants (`row_count_preserved`, `keys_subset_of`), `contract_check` emits a skipped entry and returns `status = "unverified"` instead of silently passing.
+- **Introspection:** `pipeline_overview()` and `pipeline_overview_markdown()` include a `contract` column (`pass`, `fail`, `unverified`, `declared`, or `NA`). `t-lsp` hover renders contract status, authority, policy, check counts, and failure or size-cap notes from `evidence.json`, plus hover docs for `in_contract` and `out_contract`.
 
 ### `col(...)`
 

@@ -30,6 +30,7 @@ open Ast
 --# - `duration` — node build duration in seconds (Float), or NA
 --# - `path` — Nix store path of the node output, or NA
 --# - `error` — `code: message` for failed nodes, or NA
+--# - `contract` — contract status ("pass", "fail", "unverified", "declared"), or NA
 --#
 --# @name pipeline_overview
 --# @param pipeline :: Pipeline The pipeline to summarize.
@@ -53,7 +54,7 @@ open Ast
 --# @name pipeline_overview_markdown
 --# @param pipeline :: Pipeline The pipeline to summarize.
 --# @param only :: String = NA Same filter as pipeline_overview.
---# @return :: String Markdown table with name, runtime, status, depth, error.
+--# @return :: String Markdown table with name, runtime, status, contract, depth, error.
 --# @example
 --#   pipeline_overview_markdown(p)
 --#   pipeline_overview_markdown(p, only = "failed")
@@ -141,6 +142,32 @@ let validate_only fn_name = function
              "Function `%s` argument `only` must be failed, built, unbuilt, or all, but got \"%s\"."
              fn_name s))
 
+let has_declared_contract p n =
+  let has_in =
+    match List.assoc_opt n p.p_in_contracts with
+    | Some (_ :: _) -> true
+    | _ -> false
+  in
+  let has_out =
+    match List.assoc_opt n p.p_out_contracts with
+    | Some (Some _) -> true
+    | _ -> false
+  in
+  has_in || has_out
+
+let contract_status_of_node p n h =
+  let from_evidence =
+    match h.Pipeline_status.h_path with
+    | Some path ->
+        (match Artifact_meta.read_evidence_json_of_artifact path with
+         | Some (`Assoc pairs) -> Artifact_meta.assoc_str "status" pairs
+         | _ -> None)
+    | None -> None
+  in
+  match from_evidence with
+  | Some _ as st -> st
+  | None -> if has_declared_contract p n then Some "declared" else None
+
 let build_overview_frame p only_opt =
   let node_names = List.map fst p.p_exprs in
   let depths = Pipeline_to_frame.compute_depths p.p_deps in
@@ -189,6 +216,8 @@ let build_overview_frame p only_opt =
       (str_of (fun n -> (health_of n).Pipeline_status.h_path)));
     ("error", Arrow_table.StringColumn
       (str_of (fun n -> (health_of n).Pipeline_status.h_error)));
+    ("contract", Arrow_table.StringColumn
+      (str_of (fun n -> contract_status_of_node p n (health_of n))));
   ] in
   let arrow_table = Arrow_table.create columns nrows in
   VDataFrame { arrow_table; group_keys = [] }
@@ -209,20 +238,21 @@ let overview_to_markdown p only_opt =
   in
   let filtered = List.filter (fun n -> matches_only only_opt (status_of_health (health_of n))) ordered in
   let buf = Buffer.create 512 in
-  Buffer.add_string buf "| name | runtime | status | depth | error |\n";
-  Buffer.add_string buf "|------|---------|--------|-------|-------|\n";
+  Buffer.add_string buf "| name | runtime | status | contract | depth | error |\n";
+  Buffer.add_string buf "|------|---------|--------|----------|-------|-------|\n";
   List.iter (fun n ->
     let rt = match List.assoc_opt n p.p_runtimes with Some r -> r | None -> "T" in
     let d = match List.assoc_opt n depths with Some v -> v | None -> 0 in
     let h = health_of n in
     let st = (match h.Pipeline_status.h_status with Some s -> s | None -> "NA") in
+    let ct = (match contract_status_of_node p n h with Some s -> s | None -> "NA") in
     let er = (match h.Pipeline_status.h_error with Some s -> s | None -> "") in
     let esc s =
       let b = Buffer.create (String.length s) in
       String.iter (fun c -> match c with '|' -> Buffer.add_string b "\\|" | '\n' -> Buffer.add_char b ' ' | c -> Buffer.add_char b c) s;
       Buffer.contents b
     in
-    Buffer.add_string buf (Printf.sprintf "| %s | %s | %s | %d | %s |\n" (esc n) (esc rt) (esc st) d (esc er))
+    Buffer.add_string buf (Printf.sprintf "| %s | %s | %s | %s | %d | %s |\n" (esc n) (esc rt) (esc st) (esc ct) d (esc er))
   ) filtered;
   Buffer.contents buf
 
