@@ -131,3 +131,36 @@ import tlang
 nodes = tlang.pipeline_nodes()
 print(nodes)
 ```
+
+## Runtime contract verification
+
+Verify opaque Python objects (fitted models, tensors, dicts) that `t verify`
+cannot inspect on disk, and emit canonical `evidence.json` (`schema_version =
+"1.0"`, `authority = "runtime_verified"`) with a `trust` block recording Python
+and package versions:
+
+```python
+from tlang import read_evidence, verify_object, write_evidence
+
+ev = verify_object(
+    model,
+    {
+        "has_coef": lambda m: hasattr(m, "coef_"),
+        "expected_width": lambda m: {
+            "passed": m.coef_.shape[1] == 2,
+            "message": "expected 2 features",
+            "expected": 2,
+            "actual": m.coef_.shape[1],
+        },
+    },
+    node="fit_py",
+    policy="strict",
+    packages=["scikit-learn"],
+)
+write_evidence(ev, "evidence.json")
+loaded = read_evidence("evidence.json")
+```
+
+Set `policy="assume"` to skip running checks (`status="unverified"`,
+`authority="assumed"`). Exceptions raised inside check functions are captured
+as failed check entries. Missing packages record version `"unknown"`.

@@ -58,4 +58,37 @@ assert_eq(loaded$status, "pass", "roundtrip status")
 assert_eq(loaded$node, "fit_r", "roundtrip node")
 assert_eq(loaded$authority, "runtime_verified", "roundtrip authority")
 
+# 5. Invalid policy and unnamed checks
+assert_errors <- function(expr, label) {
+  errored <- tryCatch({ force(expr); FALSE }, error = function(e) TRUE)
+  assert_true(errored, label)
+}
+assert_errors(verify_object(list(), list(), policy = "bogus"), "invalid policy errors")
+assert_errors(verify_object(list(), "not_a_list"), "non-list checks errors")
+assert_errors(verify_object(list(), list(function(o) TRUE)), "unnamed checks errors")
+
+# 6. Empty checks -> unverified/assumed
+ev_empty <- verify_object(list(), list(), node = "empty")
+assert_eq(ev_empty$status, "unverified", "empty status")
+assert_eq(ev_empty$authority, "assumed", "empty authority")
+
+# 7. Non-function entry, unsupported return type, and contract embedding
+contract_meta <- list(schema_version = "1.0", name = "model_c")
+ev_edge <- verify_object(
+  list(),
+  list(not_fn = 123, bad_ret = function(o) 42),
+  node = "edge",
+  contract = contract_meta
+)
+assert_eq(ev_edge$status, "fail", "edge fail status")
+assert_true(grepl("not a function", ev_edge$output$verification$checks[[1]]$message), "non-fn message")
+assert_true(grepl("unsupported type", ev_edge$output$verification$checks[[2]]$message), "bad return message")
+assert_eq(ev_edge$output$contract$name, "model_c", "contract embedded")
+
+# 8. Non-object JSON rejected
+bad_tmp <- tempfile(fileext = ".json")
+on.exit(unlink(bad_tmp), add = TRUE)
+writeLines("[1, 2, 3]", bad_tmp)
+assert_errors(read_evidence(bad_tmp), "read_evidence rejects JSON array")
+
 cat("R contracts tests passed!\n")

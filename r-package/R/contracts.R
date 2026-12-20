@@ -184,5 +184,9 @@ write_evidence <- function(evidence, path) {
 #' @return Parsed evidence list.
 #' @export
 read_evidence <- function(path) {
-  jsonlite::fromJSON(path, simplifyVector = FALSE)
+  data <- jsonlite::fromJSON(path, simplifyVector = FALSE)
+  if (!is.list(data) || (length(data) > 0L && is.null(names(data)))) {
+    stop(sprintf("Evidence file `%s` must contain a JSON object.", path), call. = FALSE)
+  }
+  data
 }

@@ -706,5 +706,28 @@ end
         @test loaded["status"] == "pass"
         @test loaded["node"] == "fit_jl"
         @test loaded["authority"] == "runtime_verified"
+
+        bad_path = joinpath(tmp_dir, "bad.json")
+        write(bad_path, "[1, 2, 3]\n")
+        @test_throws ErrorException read_evidence(bad_path)
     end
+
+    ev_empty = verify_object(nothing, Dict{String, Function}(); node = "empty")
+    @test ev_empty["status"] == "unverified"
+    @test ev_empty["authority"] == "assumed"
+    @test isempty(ev_empty["output"]["verification"]["checks"])
+
+    ev_edge = verify_object(
+        nothing,
+        Dict{String, Any}("not_fn" => 123, "bad_ret" => _ -> 42);
+        node = "edge",
+        packages = ["JSON"],
+        contract = Dict("schema_version" => "1.0", "name" => "model_c"),
+    )
+    @test ev_edge["status"] == "fail"
+    edge_by_name = Dict(c["name"] => c for c in ev_edge["output"]["verification"]["checks"])
+    @test occursin("not callable", edge_by_name["not_fn"]["message"])
+    @test occursin("unsupported type", edge_by_name["bad_ret"]["message"])
+    @test ev_edge["output"]["contract"]["name"] == "model_c"
+    @test ev_edge["trust"]["packages"]["JSON"] != "unknown"
 end

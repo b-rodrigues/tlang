@@ -73,6 +73,51 @@ class TestContracts(unittest.TestCase):
             loaded = read_evidence(p)
         self.assertEqual(loaded, ev)
 
+    def test_empty_checks_is_unverified_assumed(self):
+        ev = verify_object(object(), {}, node="empty")
+        self.assertEqual(ev["status"], "unverified")
+        self.assertEqual(ev["authority"], "assumed")
+        self.assertEqual(ev["output"]["verification"]["checks"], [])
+
+    def test_non_callable_and_bad_return_type(self):
+        ev = verify_object(
+            object(),
+            {"not_fn": 123, "bad_ret": lambda _: 42},  # type: ignore[dict-item]
+            node="edge",
+        )
+        self.assertEqual(ev["status"], "fail")
+        checks = {c["name"]: c for c in ev["output"]["verification"]["checks"]}
+        self.assertFalse(checks["not_fn"]["passed"])
+        self.assertIn("not callable", checks["not_fn"]["message"])
+        self.assertFalse(checks["bad_ret"]["passed"])
+        self.assertIn("unsupported type", checks["bad_ret"]["message"])
+
+    def test_contract_embedding_and_installed_package_version(self):
+        import importlib.metadata
+
+        first_dist = next(iter(importlib.metadata.distributions()))
+        pkg_name = first_dist.metadata["Name"]
+        contract_meta = {"schema_version": "1.0", "name": "model_c"}
+        ev = verify_object(
+            {"ok": True},
+            {"ok": lambda o: o["ok"]},
+            packages=[pkg_name],
+            contract=contract_meta,
+        )
+        self.assertEqual(ev["output"]["contract"], contract_meta)
+        self.assertNotEqual(ev["trust"]["packages"][pkg_name], "unknown")
+
+    def test_read_evidence_rejects_non_object_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "bad.json"
+            p.write_text("[1, 2, 3]\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                read_evidence(p)
+
+    def test_verify_object_rejects_non_mapping_checks(self):
+        with self.assertRaises(TypeError):
+            verify_object(object(), ["not_a_dict"])  # type: ignore[arg-type]
+
 
 if __name__ == "__main__":
     unittest.main()
