@@ -646,6 +646,255 @@ let run_tests pass_count fail_count failures _eval_string eval_string_env test t
   check "julia warnings writer preserves existing warnings"
     (has_sub emitted_jl "vcat(existing, cleaned)");
 
+  (* ---- Polyglot R -> Python -> Julia contract chain (static + Nix emission) ---- *)
+  let p_poly_ok =
+    match eval_v {|
+      c_raw = contract(columns = [
+        id: col("int", na_allowed = false, unique = true),
+        group: col("string", na_allowed = false, in_set = ["low", "mid", "high"])
+      ])
+      c_r_out = contract(
+        columns = [
+          id: col("int", na_allowed = false, unique = true),
+          group: col("string", na_allowed = false, in_set = ["low", "mid", "high"])
+        ],
+        invariants = [row_count_preserved(from = raw)]
+      )
+      c_py_out = contract(
+        columns = [
+          id: col("int", na_allowed = false, unique = true),
+          group: col("string", na_allowed = false, in_set = ["low", "mid", "high"]),
+          score: col("double", na_allowed = false, min = 0.0)
+        ],
+        invariants = [row_count_preserved(from = r_clean)]
+      )
+      c_py_schema = contract(
+        columns = [
+          id: col("int", na_allowed = false, unique = true),
+          group: col("string", na_allowed = false, in_set = ["low", "mid", "high"]),
+          score: col("double", na_allowed = false, min = 0.0)
+        ]
+      )
+      c_jl_out = contract(
+        columns = [
+          group: col("string", na_allowed = false, in_set = ["low", "mid", "high"]),
+          avg_score: col("double", na_allowed = false, min = 0.0)
+        ],
+        invariants = [keys_subset_of(from = py_score, col = "group")]
+      )
+      pipeline {
+        raw = node(command = read_csv("data.csv"), serializer = ^csv, out_contract = c_raw)
+        r_clean = rn(command = <{ raw }>, deps = [raw], deserializer = ^csv, serializer = ^csv, in_contract = [raw: c_raw], out_contract = c_r_out)
+        py_score = pyn(command = <{ r_clean }>, deps = [r_clean], deserializer = ^csv, serializer = ^csv, in_contract = [r_clean: c_raw], out_contract = c_py_out)
+        jl_summary = jln(command = <{ py_score }>, deps = [py_score], deserializer = ^csv, serializer = ^csv, in_contract = [py_score: c_py_schema], out_contract = c_jl_out)
+      }
+    |} with VPipeline p -> Some p | _ -> None
+  in
+  check "R -> Python -> Julia contract chain passes schema_check"
+    (match p_poly_ok with
+     | Some p ->
+         let diags = Schema_check.check_pipeline_schemas ~file:"poly.t" p in
+         not (List.exists (fun (d : Diagnostics.diagnostic) ->
+           d.diag_error_class = Diagnostics.Contract_mismatch) diags)
+     | None -> false);
+  check "R -> Python -> Julia Nix emission splits derivations across all runtimes"
+    (match p_poly_ok with
+     | Some p ->
+         let nix = Nix_emit_pipeline.emit_pipeline p in
+         has_sub nix "r_clean__contract_pre = stdenv.mkDerivation"
+         && has_sub nix "r_clean__unverified = stdenv.mkDerivation"
+         && has_sub nix "py_score__contract_pre = stdenv.mkDerivation"
+         && has_sub nix "py_score__unverified = stdenv.mkDerivation"
+         && has_sub nix "jl_summary__contract_pre = stdenv.mkDerivation"
+         && has_sub nix "jl_summary__unverified = stdenv.mkDerivation"
+         && has_sub nix "keys_subset_of"
+         && has_sub nix "row_count_preserved"
+     | None -> false);
+  let p_poly_bad =
+    match eval_v {|
+      c_r_out = contract(columns = [
+        group: col("string", na_allowed = true, in_set = ["low", "mid", "high"])
+      ])
+      c_py_in = contract(columns = [
+        group: col("string", na_allowed = false, in_set = ["low", "mid"])
+      ])
+      c_py_out = contract(columns = [
+        score: col("double", na_allowed = false, min = -1.0)
+      ])
+      c_jl_in = contract(columns = [
+        score: col("double", na_allowed = false, min = 0.0)
+      ])
+      pipeline {
+        r_clean = rn(command = <{ data.frame(group = "low") }>, serializer = ^csv, out_contract = c_r_out)
+        py_score = pyn(command = <{ r_clean }>, deps = [r_clean], deserializer = ^csv, serializer = ^csv, in_contract = [r_clean: c_py_in], out_contract = c_py_out)
+        jl_summary = jln(command = <{ py_score }>, deps = [py_score], deserializer = ^csv, serializer = ^csv, in_contract = [py_score: c_jl_in])
+      }
+    |} with VPipeline p -> Some p | _ -> None
+  in
+  check "schema_check catches mismatches across both R->Python and Python->Julia edges"
+    (match p_poly_bad with
+     | Some p ->
+         let diags =
+           Schema_check.check_pipeline_schemas ~file:"poly_bad.t" p
+           |> List.filter (fun (d : Diagnostics.diagnostic) ->
+                d.diag_error_class = Diagnostics.Contract_mismatch)
+         in
+         let has_node n =
+           List.exists (fun (d : Diagnostics.diagnostic) -> d.diag_node_id = Some n) diags
+         in
+         has_node "py_score" && has_node "jl_summary"
+     | None -> false);
+
+  (* ---- End-to-end `t verify` CLI tests (run automatically in CI) ---- *)
+  let find_repl_exe () =
+    let candidates = [
+      "../src/repl.exe";
+      "_build/default/src/repl.exe";
+      Filename.concat (Filename.dirname Sys.executable_name) "../src/repl.exe";
+    ] in
+    List.find_opt Sys.file_exists candidates
+  in
+  let read_all path =
+    let ic = open_in_bin path in
+    Fun.protect ~finally:(fun () -> close_in_noerr ic) (fun () ->
+      really_input_string ic (in_channel_length ic))
+  in
+  let run_verify repl argv =
+    let devnull = Unix.openfile "/dev/null" [Unix.O_WRONLY] 0o644 in
+    Fun.protect ~finally:(fun () -> Unix.close devnull) (fun () ->
+      let full_argv = Array.of_list (repl :: "verify" :: argv) in
+      let pid = Unix.create_process repl full_argv Unix.stdin devnull devnull in
+      match Unix.waitpid [] pid with
+      | _, Unix.WEXITED code -> code
+      | _, _ -> -1)
+  in
+  (match find_repl_exe () with
+   | None ->
+       check "t verify CLI binary found for end-to-end tests" false
+   | Some repl ->
+       let cli_dir = Filename.temp_file "t_verify_cli_" "" in
+       Sys.remove cli_dir;
+       Unix.mkdir cli_dir 0o700;
+       let write_cli name content =
+         let p = Filename.concat cli_dir name in
+         let oc = open_out_bin p in
+         output_string oc content;
+         close_out oc;
+         p
+       in
+       Fun.protect
+         ~finally:(fun () ->
+           let rec rm_rf path =
+             if Sys.file_exists path then begin
+               if Sys.is_directory path then begin
+                 Array.iter (fun entry -> rm_rf (Filename.concat path entry)) (Sys.readdir path);
+                 (try Unix.rmdir path with _ -> ())
+               end else
+                 (try Sys.remove path with _ -> ())
+             end
+           in
+           rm_rf cli_dir)
+         (fun () ->
+           let raw_csv = write_cli "raw.csv" "id,grp\n1,low\n2,high\n" in
+           let ok_csv = write_cli "ok.csv" "id,grp\n1,low\n2,high\n" in
+           let bad_csv = write_cli "bad.csv" "id,grp\n1,low\n3,other\n" in
+           let strict_json = write_cli "strict.json"
+             {|{"schema_version":"1.0","name":"s","policy":"strict","columns":[{"name":"id","type":"int","na_allowed":false,"min":1,"max":2,"in_set":null,"unique":true},{"name":"grp","type":"string","na_allowed":false,"min":null,"max":null,"in_set":["low","high"],"unique":false}],"invariants":[{"kind":"row_count_preserved","from":"raw"},{"kind":"keys_subset_of","from":"raw","col":"id"}]}|} in
+           let ev_ok = Filename.concat cli_dir "ev_ok.json" in
+           let rc1 = run_verify repl ["--node"; "clean"; "--phase"; "post"; "--out-contract"; strict_json; "--artifact"; ok_csv; "--dep"; "raw=" ^ raw_csv; "-o"; ev_ok] in
+           check "t verify CLI: strict pass with invariants"
+             (rc1 = 0 && has_sub (read_all ev_ok) "\"status\": \"pass\"");
+           let ev_bad = Filename.concat cli_dir "ev_bad.json" in
+           let rc2 = run_verify repl ["--node"; "clean"; "--phase"; "post"; "--out-contract"; strict_json; "--artifact"; bad_csv; "--dep"; "raw=" ^ raw_csv; "-o"; ev_bad] in
+           check "t verify CLI: strict fail exits 1"
+             (rc2 = 1 && has_sub (read_all ev_bad) "\"status\": \"fail\"");
+
+           let soft_dir = Filename.concat cli_dir "soft_out" in
+           Unix.mkdir soft_dir 0o700;
+           let soft_art = write_cli "soft_out/artifact" "id,grp\n1,low\n3,other\n" in
+           let soft_meta = write_cli "soft_out/meta" {|{"kind":"dataframe","dimensions":[2,2]}|} in
+           let soft_class = Filename.concat soft_dir "class" in
+           let soft_ev = Filename.concat soft_dir "evidence.json" in
+           let soft_json = write_cli "soft.json"
+             {|{"schema_version":"1.0","name":"s","policy":"soft","columns":[{"name":"id","type":"int","na_allowed":false,"min":1,"max":2,"in_set":null,"unique":true},{"name":"grp","type":"string","na_allowed":false,"min":null,"max":null,"in_set":["low","high"],"unique":false}],"invariants":[{"kind":"row_count_preserved","from":"raw"},{"kind":"keys_subset_of","from":"raw","col":"id"}]}|} in
+           let rc3 = run_verify repl ["--node"; "clean"; "--phase"; "post"; "--out-contract"; soft_json; "--artifact"; soft_art; "--dep"; "raw=" ^ raw_csv; "-o"; soft_ev] in
+           check "t verify CLI: soft fail writes VError, class, and error meta"
+             (rc3 = 0
+              && String.trim (read_all soft_class) = "VError"
+              && has_sub (read_all soft_art) "\"ContractError\""
+              && has_sub (read_all soft_meta) "\"kind\":\"error\"");
+
+           let warn_dir = Filename.concat cli_dir "warn_out" in
+           Unix.mkdir warn_dir 0o700;
+           let warn_content = "id,grp\n1,low\n3,other\n" in
+           let warn_art = write_cli "warn_out/artifact" warn_content in
+           let warn_file = Filename.concat warn_dir "warnings" in
+           let warn_ev = Filename.concat warn_dir "evidence.json" in
+           let warn_json = write_cli "warn.json"
+             {|{"schema_version":"1.0","name":"s","policy":"warn","columns":[{"name":"id","type":"int","na_allowed":false,"min":1,"max":2,"in_set":null,"unique":true}],"invariants":[]}|} in
+           let rc4 = run_verify repl ["--node"; "clean"; "--phase"; "post"; "--out-contract"; warn_json; "--artifact"; warn_art; "-o"; warn_ev] in
+           check "t verify CLI: warn fail writes ContractWarning and keeps artifact"
+             (rc4 = 0
+              && Sys.file_exists warn_file
+              && has_sub (read_all warn_file) "ContractWarning"
+              && read_all warn_art = warn_content);
+
+           let assume_json = write_cli "assume.json"
+             {|{"schema_version":"1.0","name":"s","policy":"assume","columns":[{"name":"id","type":"int","na_allowed":false}],"invariants":[{"kind":"row_count_preserved","from":"raw"}]}|} in
+           let assume_ev = Filename.concat cli_dir "ev_assume.json" in
+           let rc5 = run_verify repl ["--node"; "clean"; "--phase"; "post"; "--out-contract"; assume_json; "--artifact"; bad_csv; "--dep"; "raw=" ^ raw_csv; "-o"; assume_ev] in
+           check "t verify CLI: assume skips invariants"
+             (rc5 = 0
+              && has_sub (read_all assume_ev) "\"status\": \"unverified\""
+              && has_sub (read_all assume_ev) "\"invariants\": []");
+
+           let err_dir = Filename.concat cli_dir "err_out" in
+           Unix.mkdir err_dir 0o700;
+           let _ = write_cli "err_out/class" "VError" in
+           let err_art = write_cli "err_out/artifact" {|{"type":"VError","code":"RuntimeError","message":"boom","na_count":0,"context":{},"location":null}|} in
+           let err_ev = Filename.concat err_dir "evidence.json" in
+           let rc6 = run_verify repl ["--node"; "clean"; "--phase"; "post"; "--out-contract"; strict_json; "--artifact"; err_art; "-o"; err_ev] in
+           check "t verify CLI: existing VError artifact is preserved"
+             (rc6 = 0 && has_sub (read_all err_art) "boom");
+
+           let warn_raw = write_cli "warn_raw.csv" "id,grp\n1,low\n2,bad\n" in
+           let in_warn = write_cli "in_warn.json"
+             {|{"schema_version":"1.0","name":null,"policy":"warn","columns":[{"name":"grp","type":"string","na_allowed":true,"in_set":["low","high"]}],"invariants":[]}|} in
+           let out_ok = write_cli "out_ok.json"
+             {|{"schema_version":"1.0","name":null,"policy":"strict","columns":[{"name":"grp","type":"string","na_allowed":true,"in_set":["low","high"]}],"invariants":[]}|} in
+           let pre_ev = Filename.concat cli_dir "pre_ev.json" in
+           let post_ev = Filename.concat cli_dir "post_ev.json" in
+           let rc7a = run_verify repl ["--node"; "clean"; "--phase"; "pre"; "--in-contract"; "raw=" ^ in_warn; "--dep"; "raw=" ^ warn_raw; "-o"; pre_ev] in
+           let rc7b = run_verify repl ["--node"; "clean"; "--phase"; "post"; "--pre-evidence"; pre_ev; "--out-contract"; out_ok; "--artifact"; ok_csv; "-o"; post_ev] in
+           let post_txt = read_all post_ev in
+           check "t verify CLI: --pre-evidence merge recomputes status=fail"
+             (rc7a = 0 && rc7b = 0
+              && has_sub post_txt "\"status\": \"fail\""
+              && has_sub post_txt "\"authority\": \"t_verified\"");
+
+           let rc8 = run_verify repl ["--phase"; "bogus"] in
+           check "t verify CLI: --phase bogus exits 1" (rc8 = 1);
+
+           let types_json = write_cli "types.json" {|[{"a":1,"b":1.5},{"a":2,"b":2.5}]|} in
+           let types_c = write_cli "types_c.json"
+             {|{"schema_version":"1.0","name":null,"policy":"strict","columns":[{"name":"a","type":"int","na_allowed":false,"unique":true},{"name":"b","type":"double","na_allowed":false}],"invariants":[]}|} in
+           let ev_types = Filename.concat cli_dir "ev_types.json" in
+           let rc9 = run_verify repl ["--node"; "t"; "--phase"; "post"; "--out-contract"; types_c; "--artifact"; types_json; "-o"; ev_types] in
+           check "t verify CLI: JSON preserves int vs double"
+             (rc9 = 0 && has_sub (read_all ev_types) "\"status\": \"pass\"");
+
+           let rds_path = write_cli "model.rds" "\x1f\x8b\x08\x00\x00\x00\x00\x00" in
+           let ev_rds = Filename.concat cli_dir "ev_rds.json" in
+           let rc10 = run_verify repl ["--node"; "m"; "--phase"; "post"; "--out-contract"; types_c; "--artifact"; rds_path; "-o"; ev_rds] in
+           check "t verify CLI: gzip/RDS rejected explicitly"
+             (rc10 = 1 && has_sub (String.lowercase_ascii (read_all ev_rds)) "gzip");
+
+           let tobj_path = write_cli "val.tobj" "TLANG_SERIALIZED:0.53.2\n" in
+           let ev_tobj = Filename.concat cli_dir "ev_tobj.json" in
+           let rc11 = run_verify repl ["--node"; "t"; "--phase"; "post"; "--out-contract"; types_c; "--artifact"; tobj_path; "-o"; ev_tobj] in
+           check "t verify CLI: TLANG_SERIALIZED rejected explicitly"
+             (rc11 = 1 && has_sub (String.lowercase_ascii (read_all ev_tobj)) "default binary")));
+
   (* Test helpers supplied by test_runner are intentionally exercised through env. *)
   let _ = eval_string_env in
   let _ = test in
