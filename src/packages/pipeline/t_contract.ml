@@ -345,11 +345,476 @@ let contract_check_fn args _env =
            (Ast.Utils.type_name other))
   | _ -> Error.arity_error_named "contract_check" 2 (List.length args)
 
+(*
+--# Convert a contract into a propcraft generator spec
+--#
+--# Builds a `prop_gen_df`-compatible generator specification Dict from a
+--# `Contract`, mapping column types, numeric bounds, and `in_set` domains to
+--# `propcraft` column generators. Pass the result to `prop_for_all(...)` or
+--# `prop_show_spec(...)`.
+--#
+--# @name contract_to_gen_spec
+--# @param contract :: Contract The contract to convert.
+--# @param nrows :: Int = 30 Number of rows in generated frames.
+--# @param na_prob :: Float = 0.1 Probability of NA injection for nullable columns.
+--# @return :: Dict A `prop_gen_df` generator spec.
+--# @example
+--#   contract_to_gen_spec(c, nrows = 10, na_prob = 0.0)
+--# @family pipeline
+--# @seealso contract, contract_gen_df, prop_gen_df
+--# @export
+*)
+
+(*
+--# Generate a DataFrame satisfying a contract
+--#
+--# Synthesizes a typed Arrow DataFrame matching a `Contract`'s column names,
+--# normalized types, `na_allowed`, `min`/`max` bounds, `in_set`, `unique`, and
+--# unary invariants (`nrow_between`, `ncol_between`, `monotonic`). Fails
+--# explicitly if the contract is unsatisfiable for the requested `nrows`.
+--#
+--# @name contract_gen_df
+--# @param contract :: Contract The contract to satisfy.
+--# @param nrows :: Int = 30 Number of rows to generate.
+--# @param na_prob :: Float = 0.1 Probability of NA injection for columns with `na_allowed = true`.
+--# @param seed :: Int = NA Optional integer seed for reproducible generation.
+--# @return :: DataFrame A DataFrame satisfying the contract.
+--# @example
+--#   df = contract_gen_df(c, nrows = 20, seed = 42)
+--#   contract_check(df, c)
+--# @family pipeline
+--# @seealso contract, contract_check, contract_to_gen_spec
+--# @export
+*)
+
+let gen_check_unknown fn_name allowed named =
+  List.find_map (fun (k, _) ->
+    match k with
+    | Some n when not (List.mem n allowed) -> Some n
+    | _ -> None) named
+  |> function
+  | None -> Ok ()
+  | Some bad ->
+      Error (Error.value_error
+        (Printf.sprintf "Function `%s` got unexpected named argument `%s`." fn_name bad))
+
+let gen_int_arg fn_name name default named =
+  match find_named name named with
+  | None -> Ok default
+  | Some (VInt i) -> Ok i
+  | Some (VFloat f) when Float.is_finite f && Float.is_integer f -> Ok (int_of_float f)
+  | Some other ->
+      Error (Error.type_error
+        (Printf.sprintf "Function `%s` expects `%s` to be an Int, got %s." fn_name name (Ast.Utils.type_name other)))
+
+let gen_float_arg fn_name name default named =
+  match find_named name named with
+  | None -> Ok default
+  | Some (VFloat f) -> Ok f
+  | Some (VInt i) -> Ok (float_of_int i)
+  | Some other ->
+      Error (Error.type_error
+        (Printf.sprintf "Function `%s` expects `%s` to be numeric, got %s." fn_name name (Ast.Utils.type_name other)))
+
+let gen_opt_seed fn_name named =
+  match find_named "seed" named with
+  | None | Some (VNA _) -> Ok None
+  | Some (VInt i) -> Ok (Some i)
+  | Some other ->
+      Error (Error.type_error
+        (Printf.sprintf "Function `%s` expects `seed` to be an Int or NA, got %s." fn_name (Ast.Utils.type_name other)))
+
+let parse_in_set_value cc_type s =
+  match cc_type with
+  | "int" ->
+      (match int_of_string_opt s with
+       | Some i -> Ok (VInt i)
+       | None -> Error (Printf.sprintf "Cannot parse `in_set` value `%s` as int." s))
+  | "double" ->
+      (match float_of_string_opt s with
+       | Some f when not (Float.is_nan f) -> Ok (VFloat f)
+       | _ -> Error (Printf.sprintf "Cannot parse `in_set` value `%s` as double." s))
+  | "bool" ->
+      (match String.lowercase_ascii s with
+       | "true" -> Ok (VBool true)
+       | "false" -> Ok (VBool false)
+       | _ -> Error (Printf.sprintf "Cannot parse `in_set` value `%s` as bool." s))
+  | _ -> Ok (VString s)
+
+let col_to_gen_spec (col : column_contract) : (value, value) result =
+  let make_gen kind fields = VDict (("gen", VString kind) :: fields) in
+  match col.cc_in_set with
+  | Some [] ->
+      Error (Error.value_error (Printf.sprintf "Column `%s` has an empty `in_set`." col.cc_name))
+  | Some xs ->
+      let rec parse_all acc = function
+        | [] -> Ok (List.rev acc)
+        | s :: rest ->
+            (match parse_in_set_value col.cc_type s with
+             | Ok v -> parse_all ((None, v) :: acc) rest
+             | Error msg -> Error (Error.value_error msg))
+      in
+      (match parse_all [] xs with
+       | Error _ as err -> err
+       | Ok vs -> Ok (make_gen "one_of" [("values", VList vs)]))
+  | None ->
+      (match col.cc_type with
+       | "int" ->
+           let lo = match col.cc_min with Some f -> int_of_float (ceil f) | None -> -1000 in
+           let hi = match col.cc_max with Some f -> int_of_float (floor f) | None -> max lo 1000 in
+           if lo > hi then
+             Error (Error.value_error (Printf.sprintf "Column `%s` has no integer in [%g, %g]." col.cc_name (Option.value ~default:0.0 col.cc_min) (Option.value ~default:0.0 col.cc_max)))
+           else
+             Ok (make_gen "int_range" [("min", VInt lo); ("max", VInt hi)])
+       | "double" ->
+           let lo = match col.cc_min with Some f -> f | None -> -1000.0 in
+           let hi = match col.cc_max with Some f -> f | None -> max lo 1000.0 in
+           if Float.is_nan lo || Float.is_nan hi || lo > hi then
+             Error (Error.value_error (Printf.sprintf "Column `%s` has invalid numeric bounds [%g, %g]." col.cc_name lo hi))
+           else if lo = hi then
+             Ok (make_gen "one_of" [("values", VList [(None, VFloat lo)])])
+           else
+             Ok (make_gen "float_range" [("min", VFloat lo); ("max", VFloat hi)])
+       | "bool" -> Ok (make_gen "bool" [])
+       | "string" ->
+           let chars = List.init 26 (fun i -> (None, VString (String.make 1 (Char.chr (97 + i))))) in
+           Ok (make_gen "string" [("chars", VList chars); ("min_len", VInt 1); ("max_len", VInt 8)])
+       | "date" ->
+           Ok (make_gen "date_range" [("mode", VString "date"); ("start_day", VInt 18262); ("end_day", VInt 21914)])
+       | "datetime" ->
+           let start_us = 1577836800_000_000 in (* 2020-01-01T00:00:00Z *)
+           let end_us = 1893456000_000_000 in   (* 2030-01-01T00:00:00Z *)
+           Ok (make_gen "date_range" [("mode", VString "datetime"); ("start_micros", VInt start_us); ("end_micros", VInt end_us); ("tz", VString "UTC")])
+       | other ->
+           Error (Error.value_error (Printf.sprintf "Unsupported contract column type `%s` for generator spec." other)))
+
+let contract_to_gen_spec_fn named_args _env =
+  match gen_check_unknown "contract_to_gen_spec" ["nrows"; "na_prob"] named_args with
+  | Error e -> e
+  | Ok () ->
+      let pos = positionals named_args in
+      (match pos with
+       | [VContract c] ->
+           if c.c_columns = [] then
+             Error.value_error "Function `contract_to_gen_spec` requires a contract with at least one column."
+           else
+             (match gen_int_arg "contract_to_gen_spec" "nrows" 30 named_args,
+                    gen_float_arg "contract_to_gen_spec" "na_prob" 0.1 named_args with
+              | Error e, _ | _, Error e -> e
+              | Ok nrows, Ok _ when nrows < 0 ->
+                  Error.value_error "Function `contract_to_gen_spec` requires `nrows` >= 0."
+              | Ok _, Ok na_prob when Float.is_nan na_prob || na_prob < 0.0 || na_prob > 1.0 ->
+                  Error.value_error "Function `contract_to_gen_spec` requires `na_prob` in [0.0, 1.0]."
+              | Ok nrows, Ok na_prob ->
+                  let rec build acc = function
+                    | [] -> Ok (List.rev acc)
+                    | (col : column_contract) :: rest ->
+                        (match col_to_gen_spec col with
+                         | Error _ as err -> err
+                         | Ok spec -> build ((col.cc_name, spec) :: acc) rest)
+                  in
+                  (match build [] c.c_columns with
+                   | Error e -> e
+                   | Ok cols ->
+                       VDict [
+                         ("gen", VString "df");
+                         ("columns", VDict cols);
+                         ("nrows", VInt nrows);
+                         ("na_prob", VFloat na_prob);
+                       ]))
+       | [other] ->
+           Error.type_error
+             (Printf.sprintf "Function `contract_to_gen_spec` expects a Contract as first argument, got %s."
+                (Ast.Utils.type_name other))
+       | _ -> Error.arity_error_named "contract_to_gen_spec" 1 (List.length pos))
+
+let sort_column_monotonic direction col_data =
+  let asc = direction = "asc" in
+  let sort_opt cmp arr =
+    let vals = Array.to_list arr |> List.filter_map (fun x -> x) |> List.sort cmp in
+    let vals = if asc then vals else List.rev vals in
+    let r = ref vals in
+    Array.map (function
+      | None -> None
+      | Some _ ->
+          (match !r with
+           | v :: rest -> r := rest; Some v
+           | [] -> None)) arr
+  in
+  match col_data with
+  | Arrow_table.IntColumn a -> Arrow_table.IntColumn (sort_opt Int.compare a)
+  | Arrow_table.FloatColumn a -> Arrow_table.FloatColumn (sort_opt Float.compare a)
+  | Arrow_table.BoolColumn a -> Arrow_table.BoolColumn (sort_opt Bool.compare a)
+  | Arrow_table.StringColumn a -> Arrow_table.StringColumn (sort_opt String.compare a)
+  | Arrow_table.DateColumn a -> Arrow_table.DateColumn (sort_opt Int.compare a)
+  | Arrow_table.DatetimeColumn (a, tz) -> Arrow_table.DatetimeColumn (sort_opt Int64.compare a, tz)
+  | other -> other
+
+let generate_column rng nrows na_prob (col : column_contract) : (Arrow_table.column_data, value) result =
+  let na_mask =
+    Array.init nrows (fun _ -> col.cc_na_allowed && na_prob > 0.0 && Random.State.float rng 1.0 < na_prob)
+  in
+  let non_na = Array.fold_left (fun acc b -> if b then acc else acc + 1) 0 na_mask in
+  let shuffle arr =
+    let n = Array.length arr in
+    for i = n - 1 downto 1 do
+      let j = Random.State.int rng (i + 1) in
+      let tmp = arr.(i) in
+      arr.(i) <- arr.(j);
+      arr.(j) <- tmp
+    done
+  in
+  let fill_from_values values =
+    let r = ref 0 in
+    Array.map (fun is_na ->
+      if is_na then None
+      else
+        let v = values.(!r) in
+        incr r;
+        Some v) na_mask
+  in
+  let check_bounds () =
+    match col.cc_min, col.cc_max with
+    | Some lo, _ when Float.is_nan lo -> Error (Error.value_error (Printf.sprintf "Column `%s` has NaN `min`." col.cc_name))
+    | _, Some hi when Float.is_nan hi -> Error (Error.value_error (Printf.sprintf "Column `%s` has NaN `max`." col.cc_name))
+    | Some lo, Some hi when lo > hi -> Error (Error.value_error (Printf.sprintf "Column `%s` has `min` (%g) > `max` (%g)." col.cc_name lo hi))
+    | _ -> Ok ()
+  in
+  match col.cc_in_set with
+  | Some [] ->
+      Error (Error.value_error (Printf.sprintf "Column `%s` has an empty `in_set`." col.cc_name))
+  | Some raw_set ->
+      let uniq_set = List.sort_uniq String.compare raw_set in
+      if col.cc_unique && List.length uniq_set < non_na then
+        Error (Error.value_error
+          (Printf.sprintf "Column `%s` requires %d unique value(s), but `in_set` only has %d distinct value(s)."
+             col.cc_name non_na (List.length uniq_set)))
+      else
+        let pool = Array.of_list uniq_set in
+        if col.cc_unique then shuffle pool;
+        let pick idx =
+          if col.cc_unique then pool.(idx)
+          else pool.(Random.State.int rng (Array.length pool))
+        in
+        let strs = Array.init non_na pick in
+        (match col.cc_type with
+         | "int" ->
+             let parsed = Array.make non_na 0 in
+             let rec go i =
+               if i >= non_na then Ok (Arrow_table.IntColumn (fill_from_values parsed))
+               else match int_of_string_opt strs.(i) with
+                 | Some v -> parsed.(i) <- v; go (i + 1)
+                 | None -> Error (Error.value_error (Printf.sprintf "Cannot parse `in_set` value `%s` as int." strs.(i)))
+             in
+             go 0
+         | "double" ->
+             let parsed = Array.make non_na 0.0 in
+             let rec go i =
+               if i >= non_na then Ok (Arrow_table.FloatColumn (fill_from_values parsed))
+               else match float_of_string_opt strs.(i) with
+                 | Some v when not (Float.is_nan v) -> parsed.(i) <- v; go (i + 1)
+                 | _ -> Error (Error.value_error (Printf.sprintf "Cannot parse `in_set` value `%s` as double." strs.(i)))
+             in
+             go 0
+         | "bool" ->
+             let parsed = Array.make non_na false in
+             let rec go i =
+               if i >= non_na then Ok (Arrow_table.BoolColumn (fill_from_values parsed))
+               else match String.lowercase_ascii strs.(i) with
+                 | "true" -> parsed.(i) <- true; go (i + 1)
+                 | "false" -> parsed.(i) <- false; go (i + 1)
+                 | _ -> Error (Error.value_error (Printf.sprintf "Cannot parse `in_set` value `%s` as bool." strs.(i)))
+             in
+             go 0
+         | _ ->
+             Ok (Arrow_table.StringColumn (fill_from_values strs)))
+  | None ->
+      (match check_bounds () with
+       | Error _ as err -> err
+       | Ok () ->
+           match col.cc_type with
+           | "int" ->
+               let lo = match col.cc_min with Some f -> int_of_float (ceil f) | None -> 0 in
+               let hi = match col.cc_max with Some f -> int_of_float (floor f) | None -> max lo (lo + max 1000 non_na) in
+               if lo > hi then
+                 Error (Error.value_error (Printf.sprintf "Column `%s` has no integer within declared bounds." col.cc_name))
+               else
+                 let span_ok =
+                   if not col.cc_unique then true
+                   else (Int64.sub (Int64.of_int hi) (Int64.of_int lo) |> Int64.add 1L) >= Int64.of_int non_na
+                 in
+                 if not span_ok then
+                   Error (Error.value_error
+                     (Printf.sprintf "Column `%s` requires %d unique integer(s), but [%d, %d] is too narrow."
+                        col.cc_name non_na lo hi))
+                 else if col.cc_unique then
+                   let chosen = Hashtbl.create (max 16 non_na) in
+                   let vals = Array.make non_na lo in
+                   let range_len = hi - lo + 1 in
+                   if range_len > 0 && range_len <= max 10000 (non_na * 4) then begin
+                     let pool = Array.init range_len (fun i -> lo + i) in
+                     shuffle pool;
+                     Array.blit pool 0 vals 0 non_na
+                   end else begin
+                     for i = 0 to non_na - 1 do
+                       let rec draw () =
+                         let v = lo + Random.State.int rng range_len in
+                         if Hashtbl.mem chosen v then draw ()
+                         else (Hashtbl.add chosen v (); v)
+                       in
+                       vals.(i) <- draw ()
+                     done
+                   end;
+                   Ok (Arrow_table.IntColumn (fill_from_values vals))
+                 else
+                   let span = hi - lo + 1 in
+                   let vals = Array.init non_na (fun _ -> if span <= 0 then lo else lo + Random.State.int rng span) in
+                   Ok (Arrow_table.IntColumn (fill_from_values vals))
+           | "double" ->
+               let lo = match col.cc_min with Some f -> f | None -> 0.0 in
+               let hi = match col.cc_max with Some f -> f | None -> max lo (lo +. 1000.0) in
+               if col.cc_unique && lo = hi && non_na > 1 then
+                 Error (Error.value_error
+                   (Printf.sprintf "Column `%s` requires %d unique float(s), but min == max == %g."
+                      col.cc_name non_na lo))
+               else if col.cc_unique then
+                 let step = if non_na <= 1 then 0.0 else (hi -. lo) /. float_of_int (non_na - 1) in
+                 let vals = Array.init non_na (fun i -> lo +. (step *. float_of_int i)) in
+                 shuffle vals;
+                 Ok (Arrow_table.FloatColumn (fill_from_values vals))
+               else
+                 let vals = Array.init non_na (fun _ -> lo +. Random.State.float rng (hi -. lo)) in
+                 Ok (Arrow_table.FloatColumn (fill_from_values vals))
+           | "bool" ->
+               if col.cc_unique && non_na > 2 then
+                 Error (Error.value_error
+                   (Printf.sprintf "Column `%s` requires %d unique bool(s), but Bool only has 2 values."
+                      col.cc_name non_na))
+               else if col.cc_unique then
+                 let pool = [| false; true |] in
+                 shuffle pool;
+                 let vals = Array.sub pool 0 non_na in
+                 Ok (Arrow_table.BoolColumn (fill_from_values vals))
+               else
+                 let vals = Array.init non_na (fun _ -> Random.State.bool rng) in
+                 Ok (Arrow_table.BoolColumn (fill_from_values vals))
+           | "string" ->
+               let vals =
+                 if col.cc_unique then
+                   Array.init non_na (fun i -> Printf.sprintf "%s_%d" col.cc_name (i + 1))
+                 else
+                   Array.init non_na (fun _ ->
+                     let len = 3 + Random.State.int rng 5 in
+                     String.init len (fun _ -> Char.chr (97 + Random.State.int rng 26)))
+               in
+               if col.cc_unique then shuffle vals;
+               Ok (Arrow_table.StringColumn (fill_from_values vals))
+           | "date" ->
+               let base = 18262 in (* 2020-01-01 *)
+               let vals =
+                 if col.cc_unique then Array.init non_na (fun i -> base + i)
+                 else Array.init non_na (fun _ -> base + Random.State.int rng 3650)
+               in
+               if col.cc_unique then shuffle vals;
+               Ok (Arrow_table.DateColumn (fill_from_values vals))
+           | "datetime" ->
+               let base = 1577836800_000_000L in (* 2020-01-01T00:00:00Z *)
+               let vals =
+                 if col.cc_unique then
+                   Array.init non_na (fun i -> Int64.add base (Int64.mul (Int64.of_int i) 86_400_000_000L))
+                 else
+                   Array.init non_na (fun _ ->
+                     Int64.add base (Int64.mul (Int64.of_int (Random.State.int rng 3650)) 86_400_000_000L))
+               in
+               if col.cc_unique then shuffle vals;
+               Ok (Arrow_table.DatetimeColumn (fill_from_values vals, Some "UTC"))
+           | other ->
+               Error (Error.value_error
+                 (Printf.sprintf "Unsupported contract column type `%s` for DataFrame generation." other)))
+
+let contract_gen_df_fn named_args _env =
+  match gen_check_unknown "contract_gen_df" ["nrows"; "na_prob"; "seed"] named_args with
+  | Error e -> e
+  | Ok () ->
+      let pos = positionals named_args in
+      (match pos with
+       | [VContract c] ->
+           if c.c_columns = [] then
+             Error.value_error "Function `contract_gen_df` requires a contract with at least one column."
+           else
+             (match gen_int_arg "contract_gen_df" "nrows" 30 named_args,
+                    gen_float_arg "contract_gen_df" "na_prob" 0.1 named_args,
+                    gen_opt_seed "contract_gen_df" named_args with
+              | Error e, _, _ | _, Error e, _ | _, _, Error e -> e
+              | Ok nrows, _, _ when nrows < 0 ->
+                  Error.value_error "Function `contract_gen_df` requires `nrows` >= 0."
+              | _, Ok na_prob, _ when Float.is_nan na_prob || na_prob < 0.0 || na_prob > 1.0 ->
+                  Error.value_error "Function `contract_gen_df` requires `na_prob` in [0.0, 1.0]."
+              | Ok nrows, Ok na_prob, Ok seed_opt ->
+                  let ncols = List.length c.c_columns in
+                  let inv_err =
+                    List.find_map (function
+                      | InvNrowBetween { min_rows; max_rows } ->
+                          (match min_rows with
+                           | Some lo when nrows < lo -> Some (Printf.sprintf "Requested nrows=%d violates invariant nrow_between(min=%d)." nrows lo)
+                           | _ ->
+                               (match max_rows with
+                                | Some hi when nrows > hi -> Some (Printf.sprintf "Requested nrows=%d violates invariant nrow_between(max=%d)." nrows hi)
+                                | _ -> None))
+                      | InvNcolBetween { min_cols; max_cols } ->
+                          (match min_cols with
+                           | Some lo when ncols < lo -> Some (Printf.sprintf "Contract has %d column(s), violating invariant ncol_between(min=%d)." ncols lo)
+                           | _ ->
+                               (match max_cols with
+                                | Some hi when ncols > hi -> Some (Printf.sprintf "Contract has %d column(s), violating invariant ncol_between(max=%d)." ncols hi)
+                                | _ -> None))
+                      | InvRowCountPreserved _ | InvKeysSubsetOf _ | InvMonotonic _ -> None) c.c_invariants
+                  in
+                  (match inv_err with
+                   | Some msg -> Error.value_error msg
+                   | None ->
+                       let rng =
+                         match seed_opt with
+                         | Some s -> Random.State.make [| s |]
+                         | None -> Random.State.make_self_init ()
+                       in
+                       let rec build acc = function
+                         | [] -> Ok (List.rev acc)
+                         | (col : column_contract) :: rest ->
+                             (match generate_column rng nrows na_prob col with
+                              | Error _ as err -> err
+                              | Ok data ->
+                                  let data =
+                                    match List.find_map (function
+                                      | InvMonotonic { col = mc; direction } when mc = col.cc_name -> Some direction
+                                      | _ -> None) c.c_invariants with
+                                    | Some dir -> sort_column_monotonic dir data
+                                    | None -> data
+                                  in
+                                  build ((col.cc_name, data) :: acc) rest)
+                       in
+                       (match build [] c.c_columns with
+                        | Error e -> e
+                        | Ok cols ->
+                            let arrow_table = Arrow_table.create cols nrows in
+                            VDataFrame { arrow_table; group_keys = [] })))
+       | [other] ->
+           Error.type_error
+             (Printf.sprintf "Function `contract_gen_df` expects a Contract as first argument, got %s."
+                (Ast.Utils.type_name other))
+       | _ -> Error.arity_error_named "contract_gen_df" 1 (List.length pos))
+
 let register env =
   let env =
     Env.add "contract_to_json" (make_builtin ~name:"contract_to_json" 1 contract_to_json_fn) env
   in
   let env =
     Env.add "contract_check" (make_builtin ~name:"contract_check" 2 contract_check_fn) env
+  in
+  let env =
+    Env.add "contract_to_gen_spec" (make_builtin_named ~name:"contract_to_gen_spec" ~variadic:true 1 contract_to_gen_spec_fn) env
+  in
+  let env =
+    Env.add "contract_gen_df" (make_builtin_named ~name:"contract_gen_df" ~variadic:true 1 contract_gen_df_fn) env
   in
   env

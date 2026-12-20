@@ -1106,6 +1106,56 @@ let run_tests pass_count fail_count failures _eval_string eval_string_env test t
      && not (has_sub red_msgs "bad1")
      && not (has_sub red_msgs "bad2"));
 
+  (* ---- Stage 6a: propcraft bridge (contract_to_gen_spec + contract_gen_df) ---- *)
+  let gen_spec_res =
+    Ast.Utils.value_to_string
+      (eval_v {|c_gen = contract(columns = [id: col("int", na_allowed = false, min = 1, max = 100, unique = true), score: col("double", na_allowed = false, min = 0.0, max = 1.0), flag: col("bool", na_allowed = false), grp: col("string", na_allowed = false, in_set = ["low", "mid", "high"]), d: col("date", na_allowed = false), ts: col("datetime", na_allowed = false)], invariants = [nrow_between(min = 5, max = 50), ncol_between(min = 6, max = 6), monotonic(col = "id", direction = "asc")]); contract_to_gen_spec(c_gen, nrows = 10, na_prob = 0.0) |> prop_show_spec|})
+  in
+  check "contract_to_gen_spec produces valid propcraft df spec"
+    (has_sub gen_spec_res "prop_gen_df"
+     && has_sub gen_spec_res "prop_gen_int_range(1, 100)"
+     && has_sub gen_spec_res "prop_gen_float_range");
+
+  let gen_check_res =
+    Ast.Utils.value_to_string
+      (eval_v {|c_gen = contract(columns = [id: col("int", na_allowed = false, min = 1, max = 100, unique = true), score: col("double", na_allowed = false, min = 0.0, max = 1.0), flag: col("bool", na_allowed = false), grp: col("string", na_allowed = false, in_set = ["low", "mid", "high"]), d: col("date", na_allowed = false), ts: col("datetime", na_allowed = false)], invariants = [nrow_between(min = 5, max = 50), ncol_between(min = 6, max = 6), monotonic(col = "id", direction = "asc")]); df_gen = contract_gen_df(c_gen, nrows = 15, na_prob = 0.0, seed = 42); contract_check(df_gen, c_gen)|})
+  in
+  check "contract_gen_df output satisfies full contract including monotonic and unique"
+    (has_sub gen_check_res "\"pass\"");
+
+  let gen_repro_res =
+    Ast.Utils.value_to_string
+      (eval_v {|c_gen = contract(columns = [id: col("int", na_allowed = false, min = 1, max = 100, unique = true), score: col("double", na_allowed = false, min = 0.0, max = 1.0), flag: col("bool", na_allowed = false), grp: col("string", na_allowed = false, in_set = ["low", "mid", "high"]), d: col("date", na_allowed = false), ts: col("datetime", na_allowed = false)], invariants = [nrow_between(min = 5, max = 50), ncol_between(min = 6, max = 6), monotonic(col = "id", direction = "asc")]); identical(contract_gen_df(c_gen, nrows = 10, seed = 99), contract_gen_df(c_gen, nrows = 10, seed = 99))|})
+  in
+  check "contract_gen_df with same seed is deterministic" (gen_repro_res = "true");
+
+  let gen_pfa_res =
+    Ast.Utils.value_to_string
+      (eval_v {|c_pfa = contract(columns = [x: col("int", na_allowed = false, min = 10, max = 20)]); prop_for_all(contract_to_gen_spec(c_pfa, nrows = 5, na_prob = 0.0), \(df) nrow(df) == 5, n = 5)|})
+  in
+  check "contract_to_gen_spec works inside prop_for_all" (has_sub gen_pfa_res "PASS");
+
+  check "contract_gen_df rejects unsatisfiable unique in_set"
+    (match eval_v {|contract_gen_df(contract(columns = [g: col("string", na_allowed = false, in_set = ["a", "b"], unique = true)]), nrows = 5, na_prob = 0.0)|} with
+     | VError e -> has_sub e.message "unique"
+     | _ -> false);
+  check "contract_gen_df rejects unsatisfiable unique int range"
+    (match eval_v {|contract_gen_df(contract(columns = [i: col("int", na_allowed = false, min = 1, max = 2, unique = true)]), nrows = 5, na_prob = 0.0)|} with
+     | VError e -> has_sub e.message "unique"
+     | _ -> false);
+  check "contract_gen_df rejects unsatisfiable unique bool"
+    (match eval_v {|contract_gen_df(contract(columns = [b: col("bool", na_allowed = false, unique = true)]), nrows = 3, na_prob = 0.0)|} with
+     | VError e -> has_sub e.message "unique"
+     | _ -> false);
+  check "contract_gen_df rejects nrows violating nrow_between"
+    (match eval_v {|contract_gen_df(contract(columns = [x: col("int")], invariants = [nrow_between(min = 10)]), nrows = 5)|} with
+     | VError e -> has_sub e.message "nrow_between"
+     | _ -> false);
+  check "contract_gen_df rejects ncols violating ncol_between"
+    (match eval_v {|contract_gen_df(contract(columns = [x: col("int")], invariants = [ncol_between(min = 3)]), nrows = 5)|} with
+     | VError e -> has_sub e.message "ncol_between"
+     | _ -> false);
+
   let c_mono_typo : contract = {
     c_name = None;
     c_columns = [{ cc_name = "date"; cc_type = "date"; cc_na_allowed = false; cc_min = None; cc_max = None; cc_in_set = None; cc_unique = false }];
