@@ -144,7 +144,7 @@ let io_fns_for_runtime runtime =
 let mapped_formats_for_runtime runtime =
   List.map fst (io_fns_for_runtime runtime)
 
-let emit_node (name, expr) deps all_pipeline_node_names import_lines runtime serializer deserializer env_vars runtime_args functions includes noop script shell shell_args in_contracts out_contract ~flake_env_name =
+let emit_node ?(proven_claims = []) (name, expr) deps all_pipeline_node_names import_lines runtime serializer deserializer env_vars runtime_args functions includes noop script shell shell_args in_contracts out_contract ~flake_env_name =
   (* Safety net: only include actual nodes in this pipeline as Nix buildInputs.
      The evaluator already filters p_deps, but this guards against any edge cases. *)
   let deps = List.filter (fun d -> List.mem d all_pipeline_node_names) deps in
@@ -609,19 +609,33 @@ let emit_node (name, expr) deps all_pipeline_node_names import_lines runtime ser
               if has_pre_drv then [ "--pre-evidence"; Printf.sprintf "\"${%s}/evidence.json\"" pre_drv_name ]
               else []
             in
+            let proof_writes, proof_args =
+              if proven_claims = [] then ([], [])
+              else
+                let proofs_json =
+                  Yojson.Safe.to_string (`List (List.map (fun s -> `String s) proven_claims))
+                in
+                ([heredoc_write "_contract_proofs.json" proofs_json], ["--proofs"; "_contract_proofs.json"])
+            in
             let args =
               [ "--node"; shell_single_quote name; "--runtime"; shell_single_quote runtime;
                 "--phase"; "post"; "--out-contract"; "_contract_out.json"; "--artifact"; "\"$out/artifact\"" ]
               @ pre_ev_args
+              @ proof_args
               @ List.concat_map dep_arg post_deps
               @ [ verify_max_bytes_arg; "--output"; "\"$out/evidence.json\"" ]
             in
-            String.concat "\n" [
-              heredoc_write "_contract.json" contract_bundle_json;
-              heredoc_write "_contract_out.json" (Contract.to_string c);
-              Printf.sprintf "      t verify %s || { rc=$?; if [ -f \"$out/evidence.json\" ]; then cat \"$out/evidence.json\" >&2; fi; exit $rc; }" (String.concat " " args);
-              "      cp _contract.json \"$out/contract.json\"";
-            ]
+            String.concat "\n" (
+              [
+                heredoc_write "_contract.json" contract_bundle_json;
+                heredoc_write "_contract_out.json" (Contract.to_string c);
+              ]
+              @ proof_writes
+              @ [
+                Printf.sprintf "      t verify %s || { rc=$?; if [ -f \"$out/evidence.json\" ]; then cat \"$out/evidence.json\" >&2; fi; exit $rc; }" (String.concat " " args);
+                "      cp _contract.json \"$out/contract.json\"";
+              ]
+            )
       in
       Printf.sprintf {|
   %s = stdenv.mkDerivation {

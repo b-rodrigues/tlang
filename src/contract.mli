@@ -65,6 +65,7 @@ val load_artifact_checked :
   (Arrow_table.t, [ `Too_large of string | `Load_error of string ]) result
 
 val evidence_to_json :
+  proven_claims:string list ->
   node:string ->
   inputs:(string * contract * verification) list ->
   out_contract:contract option ->

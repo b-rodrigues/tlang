@@ -1130,7 +1130,7 @@ let verification_json (v : verification) : Yojson.Safe.t =
     ("checks", `List (List.map check_entry_json v.ver_checks));
   ]
 
-let evidence_to_json ~node ~(inputs : (string * contract * verification) list)
+let evidence_to_json ~proven_claims ~node ~(inputs : (string * contract * verification) list)
     ~out_contract ~(out_verification : verification option) ~(invariant_checks : check_entry list)
     ~policy : Yojson.Safe.t =
   let ver_failed v = v.ver_status = "fail" in
@@ -1158,11 +1158,23 @@ let evidence_to_json ~node ~(inputs : (string * contract * verification) list)
     else if has_any_checks then "pass"
     else "unverified"
   in
+  let all_out_checks_proven =
+    let out_cs =
+      (match out_verification with Some v -> v.ver_checks | None -> [])
+      @ invariant_checks
+      |> List.filter (fun (e : check_entry) -> e.chk_name <> "schema_columns")
+    in
+    proven_claims <> []
+    && inputs = []
+    && out_cs <> []
+    && List.for_all (fun (e : check_entry) -> e.chk_passed && List.mem e.chk_name proven_claims) out_cs
+  in
   let authority =
     if not has_any_checks then "assumed"
+    else if not failed && not any_unverified && all_out_checks_proven then "proven"
     else "t_verified"
   in
-  `Assoc [
+  let base_fields = [
     ("schema_version", `String "1.0");
     ("node", `String node);
     ("policy", `String (policy_to_string policy));
@@ -1175,7 +1187,12 @@ let evidence_to_json ~node ~(inputs : (string * contract * verification) list)
       ("verification", match out_verification with Some v -> verification_json v | None -> `Null);
     ]);
     ("invariants", `List (List.map check_entry_json invariant_checks));
-  ]
+  ] in
+  let fields =
+    if proven_claims = [] then base_fields
+    else base_fields @ [("proven_claims", `List (List.map (fun s -> `String s) proven_claims))]
+  in
+  `Assoc fields
 
 (* ---------- Verification orchestration (shared by CLI and tests) ---------- *)
 

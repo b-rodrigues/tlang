@@ -24,6 +24,7 @@ type verify_opts = {
   vo_format : string;
   vo_max_bytes : int;
   vo_redact_samples : bool;
+  vo_proofs : string option;
   vo_output : string option;
 }
 
@@ -2119,7 +2120,7 @@ let () =
       vo_pre_evidence = None; vo_out_contract = None; vo_artifact = None;
       vo_in_contracts = []; vo_deps = []; vo_format = "auto";
       vo_max_bytes = default_max_bytes; vo_redact_samples = default_redact_samples;
-      vo_output = None;
+      vo_proofs = None; vo_output = None;
     } in
     let rec parse_opts opts = function
       | [] -> Ok { opts with vo_in_contracts = List.rev opts.vo_in_contracts; vo_deps = List.rev opts.vo_deps }
@@ -2152,20 +2153,22 @@ let () =
            | Some n when n > 0 -> parse_opts { opts with vo_max_bytes = n } tl
            | _ -> Error (Printf.sprintf "Invalid `--max-bytes` value `%s`. Expected a positive integer." v))
       | "--redact-samples" :: tl -> parse_opts { opts with vo_redact_samples = true } tl
+      | "--proofs" :: v :: tl -> parse_opts { opts with vo_proofs = Some v } tl
       | ("--output" | "-o") :: v :: tl -> parse_opts { opts with vo_output = Some v } tl
-      | (("--node" | "--runtime" | "--phase" | "--pre-evidence" | "--out-contract" | "--artifact" | "--in-contract" | "--dep" | "--format" | "--max-bytes" | "--output" | "-o") as flag) :: [] ->
+      | (("--node" | "--runtime" | "--phase" | "--pre-evidence" | "--out-contract" | "--artifact" | "--in-contract" | "--dep" | "--format" | "--max-bytes" | "--proofs" | "--output" | "-o") as flag) :: [] ->
           Error (Printf.sprintf "Flag `%s` requires a value." flag)
       | arg :: _ -> Error (Printf.sprintf "Unknown argument `%s` for `t verify`." arg)
     in
     match parse_opts initial_opts rest with
     | Error msg ->
-        Printf.eprintf "t verify error: %s\nUsage: t verify [--node NAME] [--runtime RT] [--phase pre|post|all] [--pre-evidence FILE] [--out-contract FILE] [--artifact PATH] [--in-contract DEP=FILE]... [--dep DEP=PATH]... [--format FMT] [--max-bytes N] [--redact-samples] [--output|-o PATH]\n" msg;
+        Printf.eprintf "t verify error: %s\nUsage: t verify [--node NAME] [--runtime RT] [--phase pre|post|all] [--pre-evidence FILE] [--out-contract FILE] [--artifact PATH] [--in-contract DEP=FILE]... [--dep DEP=PATH]... [--format FMT] [--max-bytes N] [--redact-samples] [--proofs FILE] [--output|-o PATH]\n" msg;
         exit 1
     | Ok { vo_node = node_opt; vo_runtime = _runtime_opt; vo_phase = phase;
            vo_pre_evidence = pre_evidence_path; vo_out_contract = out_contract_path;
            vo_artifact = artifact_opt; vo_in_contracts = in_contract_specs;
            vo_deps = dep_specs; vo_format = format; vo_max_bytes = max_bytes;
-           vo_redact_samples = redact_samples; vo_output = output } ->
+           vo_redact_samples = redact_samples; vo_proofs = proofs_path;
+           vo_output = output } ->
         let node = match node_opt with Some n -> n | None -> "node" in
         let dep_map = dep_specs in
         let input_results =
@@ -2339,9 +2342,33 @@ let () =
                     | (_, c, _) :: _ -> c.Ast.c_policy
                     | [] -> Ast.PolicyStrict)
              in
+             let proven_claims =
+               match proofs_path with
+               | None -> []
+               | Some pp ->
+                   (match Artifact_meta.read_small_file pp with
+                    | None ->
+                        Printf.eprintf "t verify: cannot read proofs file `%s`\n" pp;
+                        []
+                    | Some raw ->
+                        (try
+                           match Yojson.Safe.from_string raw with
+                           | `List items ->
+                               List.filter_map (function
+                                 | `String s -> Some s
+                                 | `Assoc ps ->
+                                     (match List.assoc_opt "claim" ps, List.assoc_opt "status" ps with
+                                      | Some (`String c), (Some (`String "proven") | None) -> Some c
+                                      | _ -> None)
+                                 | _ -> None) items
+                           | _ -> []
+                         with Yojson.Json_error msg ->
+                           Printf.eprintf "t verify: invalid JSON in proofs file `%s`: %s\n" pp msg;
+                           []))
+             in
              let evidence =
                let base =
-                 Contract.evidence_to_json ~node ~inputs:input_results
+                 Contract.evidence_to_json ~proven_claims ~node ~inputs:input_results
                    ~out_contract:out_contract_opt ~out_verification:out_verification_only
                    ~invariant_checks ~policy
                in
@@ -2429,6 +2456,17 @@ let () =
                in_u @ out_u
              in
              List.iter (fun m -> Printf.eprintf "Contract unverified on `%s`: %s\n" node m) unverified_msgs;
+             if proven_claims <> [] then begin
+               let all_out_checks =
+                 (match out_verification_only with Some v -> v.Contract.ver_checks | None -> [])
+                 @ invariant_checks
+               in
+               List.iter (fun (chk : Contract.check_entry) ->
+                 if not chk.chk_passed && List.mem chk.chk_name proven_claims then
+                   Printf.eprintf "t verify: static proof disagreement on `%s` for claim `%s`: %s\n"
+                     node chk.chk_name chk.chk_message
+               ) all_out_checks
+             end;
              let failing_messages_of_policy target_policy =
                let in_msgs =
                  List.concat_map (fun (dep, c, v) ->

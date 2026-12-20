@@ -956,7 +956,25 @@ let run_tests pass_count fail_count failures _eval_string eval_string_env test t
            check "t verify CLI: --redact-samples hides offending sample values"
              (rc16 = 1
               && has_sub red_txt "redacted"
-              && not (has_sub red_txt "20 -> 15"))));
+              && not (has_sub red_txt "20 -> 15"));
+
+           let mono_csv = write_cli "mono.csv" "t\n1\n2\n3\n" in
+           let mono_c = write_cli "mono_c.json"
+             {|{"schema_version":"1.0","name":null,"policy":"strict","columns":[],"invariants":[{"kind":"monotonic","col":"t","direction":"asc"}]}|} in
+           let proofs_ok = write_cli "proofs_ok.json" {|["invariant:monotonic:t"]|} in
+           let ev_proof = Filename.concat cli_dir "ev_proof.json" in
+           let rc17 = run_verify repl ["--node"; "t"; "--phase"; "post"; "--out-contract"; mono_c; "--artifact"; mono_csv; "--proofs"; proofs_ok; "-o"; ev_proof] in
+           let proof_txt = read_all ev_proof in
+           check "t verify CLI: --proofs upgrades authority to proven when all checks match"
+             (rc17 = 0
+              && has_sub proof_txt "\"authority\": \"proven\""
+              && has_sub proof_txt "\"proven_claims\"");
+
+           let bad_mono_csv = write_cli "bad_mono.csv" "t\n3\n1\n" in
+           let ev_proof_bad = Filename.concat cli_dir "ev_proof_bad.json" in
+           let rc18 = run_verify repl ["--node"; "t"; "--phase"; "post"; "--out-contract"; mono_c; "--artifact"; bad_mono_csv; "--proofs"; proofs_ok; "-o"; ev_proof_bad] in
+           check "t verify CLI: disagreeing runtime check overrides static proof and fails"
+             (rc18 = 1 && has_sub (read_all ev_proof_bad) "\"status\": \"fail\"")));
 
   (* ---- New unary invariants: JSON round-trip, DESC, NA skipping, invalid dir, REPL ---- *)
   let inv_c : contract = {
@@ -1248,6 +1266,35 @@ let run_tests pass_count fail_count failures _eval_string eval_string_env test t
     (match eval_v {|contract_gen_df(contract(columns = [a: col("int"), b: col("int")], invariants = [col_compare(left = "a", op = "<", right = "b")]), nrows = 5)|} with
      | VError e -> has_sub e.message "col_compare"
      | _ -> false);
+
+  (* ---- Nix --proofs emission ---- *)
+  let mono_out_c : contract = {
+    c_name = None; c_columns = []; c_policy = PolicyStrict;
+    c_invariants = [ InvMonotonic { col = "id"; direction = "asc" } ];
+  } in
+  let p_nix_proof = make_test_pipeline
+    [("raw", raw_node_expr); ("sorted", Ast.mk_expr (Ast.BinOp { op = Ast.Pipe; left = Ast.mk_expr (Ast.Var "raw"); right = Ast.mk_expr (Ast.Call { fn = Ast.mk_expr (Ast.Var "arrange"); args = [(None, Ast.mk_expr (Ast.ColumnRef "id"))] }) }))]
+    [("raw", []); ("sorted", ["raw"])]
+    [("raw", "R"); ("sorted", "T")]
+    [("raw", []); ("sorted", [])]
+    [("raw", None); ("sorted", Some mono_out_c)]
+  in
+  let nix_proof = Nix_emit_pipeline.emit_pipeline p_nix_proof in
+  check "nix_emit_pipeline emits _contract_proofs.json and --proofs for proven T node only"
+    (has_sub nix_proof "_contract_proofs.json"
+     && has_sub nix_proof "--proofs _contract_proofs.json"
+     && has_sub nix_proof "invariant:monotonic:id");
+
+  let ev_partial =
+    Contract.evidence_to_json ~proven_claims:["invariant:monotonic:id"] ~node:"s" ~inputs:[]
+      ~out_contract:(Some mono_out_c)
+      ~out_verification:(Some { Contract.ver_status = "pass"; ver_authority = "t_verified"; ver_checks = [{ Contract.chk_name = "column:id:type"; chk_passed = true; chk_message = "ok"; chk_expected = None; chk_actual = None }] })
+      ~invariant_checks:[{ Contract.chk_name = "invariant:monotonic:id"; chk_passed = true; chk_message = "ok"; chk_expected = None; chk_actual = None }]
+      ~policy:PolicyStrict
+  in
+  check "evidence_to_json keeps authority=t_verified when only a subset of checks is proven"
+    (has_sub (Yojson.Safe.to_string ev_partial) "\"authority\":\"t_verified\""
+     && has_sub (Yojson.Safe.to_string ev_partial) "\"proven_claims\"");
 
   let c_mono_typo : contract = {
     c_name = None;
